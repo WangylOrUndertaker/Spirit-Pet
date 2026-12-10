@@ -4,8 +4,11 @@
 #include <QObject>
 #include <QJsonObject>
 #include <QWindow>
+#include <QPoint>
+#include <functional>
 
 #include "core/EmotionStateMachine.h"
+#include "interfaces/INotificationSink.h"
 
 namespace SpiritPet {
 
@@ -24,15 +27,20 @@ class FullscreenDetector;
 // 本类不包含任何 WorkBuddy 专用代码——任务数据一律经由 CapabilityBus 获取，
 // 保证“删除 WorkBuddy 扩展后本体照常运行”（测试指南 H2）。
 //
+// 同时实现 INotificationSink：托盘图标由本类持有，系统通知以它为载体，
+// 因此内核是通知出口的天然实现者（接口在 interfaces/，内核不依赖 integration/）。
+//
 // 设置面板相关：openSettings() 发出 openSettingsRequested 信号，
 // 由 main.cpp 创建/显示 SettingsPanel 窗口；设置值的读写全部经由 SettingsStore。
-class PetEngine : public QObject
+class PetEngine : public QObject, public INotificationSink
 {
     Q_OBJECT
     Q_PROPERTY(QString baseMoodName READ baseMoodName NOTIFY moodNamesChanged)
     Q_PROPERTY(QString overlayMoodName READ overlayMoodName NOTIFY moodNamesChanged)
     Q_PROPERTY(QString currentAnimation READ currentAnimation NOTIFY animationsChanged)
     Q_PROPERTY(QString overlayAnimation READ overlayAnimation NOTIFY animationsChanged)
+    // 叠加动画重触发计数（T-908）：同一叠加态持续期内再次触发时 +1，QML 据此重播动画
+    Q_PROPERTY(int overlayRetriggerCount READ overlayRetriggerCount NOTIFY animationsChanged)
     Q_PROPERTY(bool hasRunningTasks READ hasRunningTasks NOTIFY taskStateChanged)
     Q_PROPERTY(bool hasErroredTasks READ hasErroredTasks NOTIFY taskStateChanged)
     Q_PROPERTY(int runningCount READ runningCount NOTIFY taskStateChanged)
@@ -42,6 +50,9 @@ class PetEngine : public QObject
     Q_PROPERTY(int topTaskPercent READ topTaskPercent NOTIFY taskStateChanged)
     Q_PROPERTY(QString topTaskEta READ topTaskEta NOTIFY taskStateChanged)
     Q_PROPERTY(bool clickThrough READ isClickThrough NOTIFY clickThroughChanged)
+    // 到点提醒气泡（REQ-204）：非空时显示；提醒被清除后恢复为空
+    Q_PROPERTY(QString reminderTitle READ reminderTitle NOTIFY reminderChanged)
+    Q_PROPERTY(QString reminderBody READ reminderBody NOTIFY reminderChanged)
 public:
     explicit PetEngine(CapabilityBus *bus,
                        ExtensionManager *extensions,
@@ -60,6 +71,7 @@ public:
     QString overlayMoodName() const;
     QString currentAnimation() const;
     QString overlayAnimation() const;
+    int overlayRetriggerCount() const;
     bool hasRunningTasks() const { return m_hasRunning; }
     bool hasErroredTasks() const { return m_hasErrored; }
     int runningCount() const { return m_runningCount; }
@@ -69,17 +81,48 @@ public:
     int topTaskPercent() const { return m_topTaskPercent; }
     QString topTaskEta() const { return m_topTaskEta; }
     bool isClickThrough() const { return m_clickThrough; }
+    QString reminderTitle() const { return m_reminderTitle; }
+    QString reminderBody() const { return m_reminderBody; }
 
     // ---- QML 可调用方法 ----
     Q_INVOKABLE void simulateClickInteraction(); // 点击互动（QML 按下左键时转发）
     Q_INVOKABLE void cyclePetSize();            // 循环切换大小档位
-    Q_INVOKABLE void setClickThrough(bool on);  // 勿扰/穿透模式
+    // 鼠标穿透（仅供 selftest/E2E 验证窗口样式与通知抑制路径，不再暴露给右键菜单——T-910：
+    // 穿透后鼠标点不到宠物，没有任何解除入口，用户会"再也选不中宠物"）
+    Q_INVOKABLE void setClickThrough(bool on);
     Q_INVOKABLE void openSettings();            // 打开设置面板
     Q_INVOKABLE void requestQuit();             // 退出宠物
+    Q_INVOKABLE void dismissReminder();         // 收起当前提醒气泡（用户点击"知道了"）
+
+    // ---- 拖拽（T-906）----
+    // 位移计算在 C++ 用真实屏幕坐标，与窗口位置完全解耦。
+    // QML 只在鼠标按下/移动/松开时转发，不参与任何位移计算（铁律 4：QML 零业务逻辑）。
+    // 旧版在 QML 用 mouse.x/y（窗口局部坐标）算 delta，窗口一动参考系就漂移，
+    // 导致"拖拽不跟手"（实测窗口只能追上光标位移的约 10%）。
+    //
+    // 光标来源可注入：默认读 QCursor::pos()；selftest 可注入确定性的位置序列，
+    // 使算法可在沙箱内被验证（沙箱对 QCursor::setPos 的行为不稳定）。
+    Q_INVOKABLE void beginDrag();               // 鼠标按下：记录光标与窗口起点
+    Q_INVOKABLE void moveDrag();                // 鼠标移动：按屏幕坐标差移动窗口
+    Q_INVOKABLE void endDrag();                 // 鼠标松开：持久化位置
+    bool isDragging() const { return m_dragging; }
+    // 屏幕边界约束（T-907）：窗口左上角所在屏幕上至少保留这么多像素可见。
+    // public 是为了让 selftest E10 能用同一常量做断言。
+    static constexpr int kMinVisiblePx = 80;
+    // 注入光标位置提供器（selftest 用；传空恢复默认 QCursor::pos）
+    void setCursorPositionProvider(std::function<QPoint()> provider);
 
     // 退出前清理（供 main.cpp 在 aboutToQuit 时调用）：移除托盘图标并释放资源。
     // 必须在 QML 窗口销毁前调用，详见 main.cpp 中的析构顺序说明。
     void releaseTrayIcon();
+
+    // ---- INotificationSink（T-105）----
+    // 发送系统通知。抑制规则（任一命中即返回 false 且不产生任何视觉/声音）：
+    //   ① 穿透模式开启（仅供自动化测试，UI 已无入口，T-910）；② 用户关闭"任务完成系统通知"开关。
+    // 能力层/集成层通过 INotificationSink* 调用，不依赖 PetEngine。
+    bool notify(const QString &title, const QString &body) override;
+    // 供 selftest 断言：最近一次 notify 是否被抑制
+    bool lastNotificationSuppressed() const { return m_lastNotificationSuppressed; }
 
     // ---- E2E 测试支撑（经本地命令通道调用，见 SingleInstanceGuard 命令协议）----
     // 返回运行状态 JSON：窗口几何/可见性/皮肤/尺寸/穿透/全屏隐藏/情绪/任务摘要/动画
@@ -93,18 +136,23 @@ signals:
     void taskStateChanged();
     void clickThroughChanged();
     void notificationPosted(const QString &title, const QString &body);
+    void reminderChanged();
     void openSettingsRequested();
     void quitRequested();
 
 private slots:
     void onBusTasksChanged();
     void onFullscreenChanged(bool fullscreen);
+    void onReminderPosted(const QString &id, const QString &title, const QString &body);
+    void onReminderCleared(const QString &id);
 
 private:
     void refreshTaskState();
     void applyAutoStart();                      // 把设置中的自启标记写入注册表
     void showSystemNotification(const QString &title, const QString &body);
     void ensureTrayIcon();                      // 创建托盘图标（通知载体）
+
+    bool m_lastNotificationSuppressed = false;
 
     CapabilityBus *m_bus = nullptr;
     ExtensionManager *m_extensions = nullptr;
@@ -135,6 +183,22 @@ private:
     QString m_lastRunningTaskName;
     // 最近一次全屏检测结果（供 statusJson 暴露给 E2E 测试）
     bool m_lastFullscreenDetected = false;
+
+    // 到点提醒（REQ-204）：当前正在显示的提醒；空字符串表示无
+    QString m_reminderId;
+    QString m_reminderTitle;
+    QString m_reminderBody;
+
+    // 拖拽状态（T-906）
+    bool m_dragging = false;
+    QPoint m_dragPressCursor;     // 按下时光标屏幕坐标
+    QPoint m_dragPressWindow;     // 按下时窗口屏幕坐标
+    std::function<QPoint()> m_cursorProvider;   // 为空时用 QCursor::pos()
+
+    // 屏幕边界约束（T-907）：保证窗口左上角所在屏幕上至少能看到 kMinVisiblePx 像素，
+    // 防止宠物被拖出屏幕 / 分辨率变化后保存在屏幕外而"消失"。
+    // 不要求完全在屏内——那会让多显示器边缘拖动卡住。
+    QPoint clampToScreen(const QPoint &pos) const;
 };
 
 } // namespace SpiritPet

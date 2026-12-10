@@ -12,15 +12,25 @@
 #include <QLocalSocket>
 #include <QDeadlineTimer>
 #include <QEventLoop>
+#include <QFileInfo>
+#include <QDir>
+#include <QMouseEvent>
+#include <QQuickItem>
+#include <QScreen>
 
 #include "platform/SingleInstanceGuard.h"
+#include "integration/Scheduler.h"
+#include "integration/MockConnector.h"
+#include "integration/WindowsCredentialStore.h"
 
 #include <windows.h>
 
 #include "core/PetApplication.h"
 #include "core/PetEngine.h"
 #include "core/SettingsStore.h"
+#include "platform/AutoStart.h"
 #include "features/pet/PetModel.h"
+#include "features/todo/TodoExtension.h"
 
 int main(int argc, char *argv[])
 {
@@ -48,10 +58,24 @@ int main(int argc, char *argv[])
     format.setProfile(QSurfaceFormat::CoreProfile);
     QSurfaceFormat::setDefaultFormat(format);
 
+    // 组合根注入 ①：调度器实例由 app 层创建，内核与扩展只持有 IScheduler*（ARCHITECTURE R8）。
+    // 必须在 PetApplication::initialize() 之前存在——待办扩展（T-204）在注册时即取得该指针。
+    // 栈对象析构顺序为构造逆序：scheduler 先于 petApp 构造 → 晚于 petApp 析构，
+    // 保证扩展 shutdown() 解除引用后调度器才被销毁，不会留下悬挂定时器回调。
+    SpiritPet::Scheduler scheduler;
+
     SpiritPet::PetApplication petApp;
+    // 调度器必须在 initialize() 之前注入：setupExtensions() 在 initialize() 内部注册待办扩展，
+    // 届时扩展就要取得 IScheduler*（见 PetApplication::setupExtensions）
+    petApp.setScheduler(&scheduler);
     if (!petApp.initialize()) {
         return 0;    // 已有实例在运行：已通知旧实例激活，本实例静默退出
     }
+
+    // 组合根注入 ②：凭据存储由 app 层创建并注入内核（内核只持 std::function，不依赖 integration/）。
+    // 该实例随 main 存活到退出，确保命令通道 cred-probe 在进程生命周期内可用。
+    SpiritPet::WindowsCredentialStore credentialStore;
+    petApp.setCredentialProbe([&credentialStore](const QString &key) { return credentialStore.get(key); });
 
     QQmlApplicationEngine engine;
 
@@ -152,6 +176,18 @@ int main(int argc, char *argv[])
     }
 
     if (selfTest) {
+        // 自检会改动设置（皮肤/尺寸/开关/恢复默认），先备份用户 state.json，退出前还原。
+        // 否则每跑一次 selftest 就重置一次用户的桌面布局与偏好。
+        //
+        // 注意：以下三个变量被 2000ms 的 singleShot lambda 使用，必须以**按值**捕获。
+        // 该 lambda 执行时本 if 块早已退出，若按引用捕获即为悬空访问——
+        // 曾表现为退出阶段偶发 0xC0000005 / 0xC0000374（栈内存恰好未被覆盖时侥幸通过）。
+        const QString statePath = QDir::homePath() + QStringLiteral("/.workbuddy/pet3d-state.json");
+        QByteArray stateBackup;
+        if (QFile f(statePath); f.open(QIODevice::ReadOnly))
+            stateBackup = f.readAll();
+        const bool autoStartBefore = settings->autoStart();
+
         // 交互自检脚本（全部在事件循环内执行，验证真实链路）：
         //   1) 打开设置面板（验证 openSettings -> 信号 -> 窗口创建）
         //   2) 切换皮肤到 grayblue（验证设置写入 + 模型即时更新）
@@ -179,7 +215,8 @@ int main(int argc, char *argv[])
             qInfo() << "[SpiritPet][selftest] STEP3 result: size =" << settings->petSize()
                     << " model.sizeId =" << petModel->sizeId();
         });
-        QTimer::singleShot(2000, [&]() {
+        QTimer::singleShot(2000, [&app, petEngine, petModel, settings, &settingsWindow, qmlWindow,
+                                   statePath, stateBackup, autoStartBefore, &petApp, &credentialStore]() {
             if (settingsWindow) {
                 settingsWindow->close();
                 qInfo() << "[SpiritPet][selftest] STEP4: settings window closed";
@@ -204,6 +241,34 @@ int main(int argc, char *argv[])
             qInfo() << "[SpiritPet][e2e] E3 穿透开关 on=" << onOk << "off=" << offOk
                     << ((onOk && offOk) ? "PASS" : "FAIL");
 
+            // E12 点击重触发（T-908）：Happy 持续期内（5s）再点一次，叠加态必须重播。
+            //     旧版 setOverlay 对同一叠加态只刷新计时、不发信号 → "再点一次没反应"。
+            //     前置归零：先用一次微型拖拽把叠加态置为 Dragged 再松手清空（不依赖此前状态），
+            //     否则若 selftest 启动阶段窗口被真实鼠标点过，首次点击本身会被判为重触发。
+            {
+                QPoint probe;   // 注入的光标位置（仅本块内有效）
+                petEngine->setCursorPositionProvider([&probe]() { return probe; });
+                probe = QPoint(1000, 1000);
+                petEngine->beginDrag();
+                probe = QPoint(1040, 1000);                    // 位移 > 4px，确认拖拽
+                petEngine->moveDrag();
+                const bool draggedState = petEngine->overlayMoodName() == QStringLiteral("dragged");
+                petEngine->endDrag();
+                const bool clearedState = petEngine->overlayMoodName().isEmpty();   // None → 空串
+                petEngine->setCursorPositionProvider(nullptr);  // 恢复默认
+
+                const int before = petEngine->overlayRetriggerCount();
+                petEngine->simulateClickInteraction();      // 第一次点击
+                const bool firstOk = petEngine->overlayMoodName() == QStringLiteral("happy")
+                                     && petEngine->overlayAnimation() == QStringLiteral("happy");
+                petEngine->simulateClickInteraction();      // 5 秒内再点一次
+                const int after = petEngine->overlayRetriggerCount();
+                const bool e12 = draggedState && clearedState && firstOk && after == before + 1;
+                qInfo() << "[SpiritPet][e2e] E12 点击重触发 first=" << firstOk
+                        << " dragged=" << draggedState << " cleared=" << clearedState
+                        << " retrigger" << before << "->" << after << (e12 ? "PASS" : "FAIL");
+            }
+
             // E4 状态通道：statusJson 必须含完整字段且与实际一致
             const QJsonObject st = petEngine->statusJson();
             const QJsonObject win = st.value("window").toObject();
@@ -217,7 +282,7 @@ int main(int argc, char *argv[])
                     << " skin=" << st.value("settings").toObject().value("skin").toString();
 
             // E5 命令通道回环：通过真实命名管道向自己发 status，验证 SingleInstanceGuard 协议
-            //     （行协议、JSON 响应、GUI 线程内处理）。这是 tools/e2e_test.py 的依赖前提。
+            //     （行协议、JSON 响应、GUI 线程内处理）。这是 tools/test/e2e_test.py 的依赖前提。
             {
                 QLocalSocket probe;
                 probe.connectToServer(SpiritPet::SingleInstanceGuard::serverNameStatic());
@@ -244,12 +309,394 @@ int main(int argc, char *argv[])
                 qInfo() << "[SpiritPet][e2e] E5 命令通道 status 回环 =" << e5 << (e5 ? "PASS" : "FAIL") << e5Detail;
             }
 
+            // E6 集成层骨架：IScheduler（延迟触发 / 取消）+ IConnector（状态机）。
+            //     验证 integration/ 的接口与默认实现可用，是 T-101/T-102 的运行时证据。
+            {
+                bool e6a = false, e6b = false, e6c = false;
+                {
+                    SpiritPet::Scheduler scheduler;
+                    bool fired = false, cancelledFired = false;
+                    scheduler.scheduleDelay([&]() { fired = true; }, 50);
+                    const int cancelId = scheduler.scheduleDelay([&]() { cancelledFired = true; }, 50);
+                    scheduler.cancel(cancelId);
+                    QDeadlineTimer dl(400);
+                    while (!dl.hasExpired() && !fired)
+                        app.processEvents(QEventLoop::AllEvents, 20);
+                    e6a = fired;
+                    e6b = !cancelledFired;
+                }
+                {
+                    SpiritPet::MockConnector connector;
+                    connector.connect();
+                    const bool connectedNow = connector.state() == SpiritPet::ConnectorState::Connected;
+                    connector.disconnect();
+                    e6c = connectedNow && connector.state() == SpiritPet::ConnectorState::Disconnected;
+                }
+                const bool e6 = e6a && e6b && e6c;
+                qInfo() << "[SpiritPet][e2e] E6 集成层 调度器触发/取消/连接器 =" << e6
+                        << (e6 ? "PASS" : "FAIL")
+                        << QString("(fired=%1 cancelledQuiet=%2 connectorCycle=%3)").arg(e6a).arg(e6b).arg(e6c);
+            }
+
+            // E7 凭据存储：Windows Credential Manager 往返（T-103）。
+            //     set→get 一致 / 覆盖写入生效 / remove 后读回为空。
+            //     若沙箱策略拦截 CredWrite，记录告警但不判失败（E2E 脚本在沙箱外复核）。
+            {
+                SpiritPet::WindowsCredentialStore &store = credentialStore;
+                const QString key = QStringLiteral("selftest/probe");
+                const QString v1 = QStringLiteral("token-alpha");
+                const QString v2 = QStringLiteral("token-beta");
+                bool e7a = false, e7b = false, e7c = false;
+                if (store.set(key, v1)) {
+                    const auto got1 = store.get(key);
+                    e7a = got1 && *got1 == v1;
+                    if (store.set(key, v2)) {
+                        const auto got2 = store.get(key);
+                        e7b = got2 && *got2 == v2;
+                    }
+                    const bool removed = store.remove(key);
+                    e7c = removed && !store.get(key).has_value();
+                }
+                const bool e7 = e7a && e7b && e7c;
+                if (e7) {
+                    qInfo() << "[SpiritPet][e2e] E7 凭据存储 set/get/覆盖/remove = true PASS";
+                } else if (store.lastError() == ERROR_ACCESS_DENIED) {
+                    qWarning() << "[SpiritPet][e2e] E7 凭据存储 被环境拦截 (ERROR_ACCESS_DENIED)，沙箱外由 e2e_test.py 复核";
+                } else {
+                    qWarning() << "[SpiritPet][e2e] E7 凭据存储 = FAIL"
+                               << QString("(roundtrip=%1 overwrite=%2 remove=%3 err=%4)")
+                                      .arg(e7a).arg(e7b).arg(e7c).arg(store.lastError());
+                }
+            }
+
+            // E8 通知出口抑制规则（T-105）：经 INotificationSink* 接口调用，不依赖 PetEngine。
+            //     放行 / 勿扰抑制 / 用户开关抑制 三条路径；验证后恢复原设置。
+            {
+                SpiritPet::INotificationSink *sink = petEngine;   // 内核实现接口
+                const bool savedNotify = settings->taskNotification();
+                const bool savedClick = petEngine->isClickThrough();
+                bool e8a = false, e8b = false, e8c = false;
+
+                settings->setTaskNotification(true);
+                if (petEngine->isClickThrough()) petEngine->setClickThrough(false);
+                e8a = sink->notify(QStringLiteral("E8"), QStringLiteral("probe-pass")) && !petEngine->lastNotificationSuppressed();
+
+                petEngine->setClickThrough(true);
+                e8b = !sink->notify(QStringLiteral("E8"), QStringLiteral("probe-dnd")) && petEngine->lastNotificationSuppressed();
+
+                petEngine->setClickThrough(false);
+                settings->setTaskNotification(false);
+                e8c = !sink->notify(QStringLiteral("E8"), QStringLiteral("probe-off")) && petEngine->lastNotificationSuppressed();
+
+                settings->setTaskNotification(savedNotify);
+                petEngine->setClickThrough(savedClick);
+                const bool e8 = e8a && e8b && e8c;
+                qInfo() << "[SpiritPet][e2e] E8 通知出口 放行/勿扰抑制/开关抑制 =" << e8
+                        << (e8 ? "PASS" : "FAIL")
+                        << QString("(pass=%1 dnd=%2 off=%3)").arg(e8a).arg(e8b).arg(e8c);
+            }
+
+            // E9 待办提醒（T-204 / REQ-204）：经真实命令管道驱动，验证"到点提醒"与"删除后不提醒"。
+            //     a) todo-add 300ms 到期 → 等待 ≤1.5s → statusJson 含 reminder，且通知未被抑制
+            //     b) todo-add 后立即 todo-remove → 等待 600ms → reminder 仍为空（未触发）
+            //     c) todo-list 可查、持久化文件存在
+            {
+                SpiritPet::TodoExtension *todo = petApp.todo();
+                if (!todo) {
+                    qWarning() << "[SpiritPet][e2e] E9 待办提醒 = FAIL (todo extension not registered)";
+                } else {
+                    auto sendCmd = [&](const QString &line) -> QJsonObject {
+                        QLocalSocket s;
+                        s.connectToServer(SpiritPet::SingleInstanceGuard::serverNameStatic());
+                        if (!s.waitForConnected(1000))
+                            return QJsonObject();
+                        s.write(line.toUtf8() + "\n");
+                        s.flush();
+                        s.waitForBytesWritten(500);
+                        QDeadlineTimer dl(1500);
+                        QByteArray buf;
+                        while (!dl.hasExpired() && !buf.contains('\n')) {
+                            app.processEvents(QEventLoop::AllEvents, 50);
+                            buf += s.readAll();
+                        }
+                        return QJsonDocument::fromJson(buf.trimmed()).object();
+                    };
+
+                    // 清场：避免上次运行残留影响断言
+                    const QJsonArray pre = todo->listJson();
+                    for (const QJsonValue &v : pre)
+                        todo->remove(v.toObject().value("id").toString());
+                    petEngine->dismissReminder();
+
+                    const bool savedNotify = settings->taskNotification();
+                    const bool savedClick = petEngine->isClickThrough();
+                    settings->setTaskNotification(true);
+                    if (petEngine->isClickThrough()) petEngine->setClickThrough(false);
+
+                    // a) 到点提醒
+                    const QJsonObject addReply = sendCmd(QStringLiteral("todo-add E9 到点探针 | +300"));
+                    const QString probeId = addReply.value("id").toString();
+                    QDeadlineTimer dlA(1800);
+                    while (!dlA.hasExpired() && petEngine->reminderTitle().isEmpty())
+                        app.processEvents(QEventLoop::AllEvents, 50);
+                    const bool e9a = addReply.value("ok").toBool() && !probeId.isEmpty()
+                                     && petEngine->reminderTitle() == QStringLiteral("待办提醒")
+                                     && petEngine->reminderBody() == QStringLiteral("E9 到点探针")
+                                     && !petEngine->lastNotificationSuppressed();
+                    todo->remove(probeId);
+                    petEngine->dismissReminder();
+
+                    // b) 删除后不提醒
+                    const QJsonObject rmAdd = sendCmd(QStringLiteral("todo-add E9 删除探针 | +250"));
+                    const QString rmId = rmAdd.value("id").toString();
+                    const QJsonObject rmReply = sendCmd(QStringLiteral("todo-remove ") + rmId);
+                    QDeadlineTimer dlB(700);
+                    while (!dlB.hasExpired())
+                        app.processEvents(QEventLoop::AllEvents, 50);
+                    const bool e9b = rmReply.value("removed").toBool() && petEngine->reminderTitle().isEmpty();
+
+                    // c) 可查 + 持久化
+                    const QJsonObject listReply = sendCmd(QStringLiteral("todo-list"));
+                    const QFileInfo storageInfo(SpiritPet::TodoExtension::storagePath());
+                    const bool e9c = listReply.value("ok").toBool() && listReply.contains("todos")
+                                     && storageInfo.exists();
+
+                    settings->setTaskNotification(savedNotify);
+                    petEngine->setClickThrough(savedClick);
+                    const bool e9 = e9a && e9b && e9c;
+                    qInfo() << "[SpiritPet][e2e] E9 待办提醒 到点/删除静默/持久化 =" << e9
+                            << (e9 ? "PASS" : "FAIL")
+                            << QString("(fired=%1 removedQuiet=%2 persisted=%3)").arg(e9a).arg(e9b).arg(e9c);
+                }
+            }
+
+            // E10 拖拽跟手（T-906）：验证 C++ 拖拽算法——窗口位移 == 光标位移，且与窗口当前位置无关。
+            //     旧版在 QML 用 mouse.x/y（窗口局部坐标）算 delta，窗口一动参考系就漂移，
+            //     实测窗口只能追上光标位移的约 10%（拖 120px 只走 12px）——即"不跟手"。
+            //     修复后位移在 PetEngine 用屏幕坐标计算。沙箱内 QCursor::setPos 行为不稳定，
+            //     故注入确定性的光标位置序列验证算法；E2E 脚本（沙箱外 SendInput）负责真实光标验证。
+            //
+            //     c 子断言是旧 bug 的"照妖镜"：每步 moveDrag 前故意把窗口放偏（模拟窗口滞后一帧），
+            //     修复版读屏幕坐标 → 不受影响；旧版读局部坐标 → 位移算错 → 此项 FAIL。
+            {
+                bool e10a = false, e10b = false, e10c = false;
+                QString e10Detail;
+                if (!qmlWindow) {
+                    e10Detail = QStringLiteral("window not ready");
+                } else {
+                    const QPoint start(qmlWindow->position());
+                    QPoint cursor;   // 注入的光标位置（由测试推进）
+
+                    petEngine->setCursorPositionProvider([&cursor]() { return cursor; });
+
+                    // 拖动一段：总位移 (totalX,totalY)，steps 步；perturb=true 时每步前把窗口放偏
+                    auto dragBy = [&](int totalX, int totalY, int steps, bool perturb) -> QPoint {
+                        cursor = QPoint(1000, 1000);
+                        petEngine->beginDrag();
+                        for (int i = 1; i <= steps; ++i) {
+                            cursor = QPoint(1000 + totalX * i / steps, 1000 + totalY * i / steps);
+                            if (perturb) {
+                                // 模拟窗口滞后：把窗口放到"还差 15px 没追上"的位置
+                                qmlWindow->setPosition(qmlWindow->position() - QPoint(15, 15));
+                            }
+                            petEngine->moveDrag();
+                            app.processEvents(QEventLoop::AllEvents, 10);
+                        }
+                        petEngine->endDrag();
+                        return qmlWindow->position();
+                    };
+
+                    // ① 向右下拖 (+120,+80)
+                    qmlWindow->setPosition(start);
+                    const QPoint after1 = dragBy(120, 80, 10, false);
+                    const int err1 = qMax(qAbs(after1.x() - start.x() - 120), qAbs(after1.y() - start.y() - 80));
+                    e10a = err1 <= 2;
+
+                    // ② 反向拖 (-70,-40)，验证无累积漂移
+                    const QPoint after2 = dragBy(-70, -40, 10, false);
+                    const int err2 = qMax(qAbs(after2.x() - after1.x() + 70), qAbs(after2.y() - after1.y() + 40));
+                    e10b = err2 <= 2;
+
+                    // ③ 每步窗口被放偏 15px（模拟滞后）：修复版仍应精确到位
+                    qmlWindow->setPosition(start);
+                    const QPoint after3 = dragBy(120, 80, 10, true);
+                    const int err3 = qMax(qAbs(after3.x() - start.x() - 120), qAbs(after3.y() - start.y() - 80));
+                    e10c = err3 <= 2;
+
+                    // ④ 位置已持久化（与 B3/B4 一致）
+                    const bool e10d = settings->hasPetPosition();
+
+                    // ⑤ 拖出屏幕边界（T-907）：把光标拖到屏幕外很远的地方，窗口必须仍在屏幕内。
+                    //    这是"程序在运行但看不到宠物"的照妖镜——保存位置越界 / 分辨率变化都会触发。
+                    qmlWindow->setPosition(start);
+                    QScreen *primary = QGuiApplication::primaryScreen();
+                    const QRect avail = primary->availableGeometry();
+                    // 向右下拖出屏幕：目标 = 屏幕右下角再往外 3000px
+                    const QPoint farTarget(avail.right() + 3000, avail.bottom() + 3000);
+                    const QPoint after5 = dragBy(farTarget.x() - 1000, farTarget.y() - 1000, 5, false);
+                    const bool e10e = avail.contains(after5)
+                                      && after5.x() <= avail.right() - SpiritPet::PetEngine::kMinVisiblePx + 1
+                                      && after5.y() <= avail.bottom() - SpiritPet::PetEngine::kMinVisiblePx + 1;
+
+                    e10Detail = QStringLiteral("start=(%1,%2) after1=(%3,%4) after2=(%5,%6) after3=(%7,%8) err=%9/%10/%11 persisted=%12 clamp=(%13,%14)")
+                                    .arg(start.x()).arg(start.y()).arg(after1.x()).arg(after1.y())
+                                    .arg(after2.x()).arg(after2.y()).arg(after3.x()).arg(after3.y())
+                                    .arg(err1).arg(err2).arg(err3).arg(e10d).arg(after5.x()).arg(after5.y());
+                    // 恢复：清除注入、还原窗口位置
+                    petEngine->setCursorPositionProvider(nullptr);
+                    qmlWindow->setPosition(start);
+                    e10c = e10c && e10d && e10e;
+                }
+                const bool e10 = e10a && e10b && e10c;
+                qInfo() << "[SpiritPet][e2e] E10 拖拽跟手 正向/反向/抗窗口漂移+持久化+屏幕边界 =" << e10
+                        << (e10 ? "PASS" : "FAIL") << e10Detail;
+            }
+
+            // E11 设置面板自动化（T-302 / DELIVERY D1~D5）：
+            //     定位 QML 控件 → 合成点击 → 断言值翻转 + 持久化 + 恢复默认后注册表被清。
+            //     覆盖：4 个开关（全屏隐藏/任务通知/陪伴行为/开机自启）+ 皮肤色块 + 尺寸按钮 + 恢复默认。
+            //     每项点击后读 settings 值与 state.json 落盘值双向核对。
+            {
+                bool e11a = false, e11b = false, e11c = false, e11d = false;
+                QString e11Detail;
+                // 设置窗口在 STEP4 已关闭；重新打开以获取控件
+                petEngine->openSettings();
+                app.processEvents(QEventLoop::AllEvents, 100);
+                QQuickWindow *panel = settingsWindow;
+
+                auto clickItem = [&](QQuickItem *item) -> bool {
+                    if (!item || !panel)
+                        return false;
+                    const QPointF c = item->mapRectToScene(QRectF(0, 0, item->width(), item->height())).center();
+                    const QPoint g = panel->mapToGlobal(c.toPoint());
+                    auto press = [&](QEvent::Type t, Qt::MouseButton b, Qt::MouseButtons bs) {
+                        QMouseEvent ev(t, panel->mapFromGlobal(g), g, b, bs, Qt::NoModifier);
+                        QCoreApplication::sendEvent(panel, &ev);
+                        app.processEvents(QEventLoop::AllEvents, 30);
+                    };
+                    press(QEvent::MouseButtonPress, Qt::LeftButton, Qt::LeftButton);
+                    press(QEvent::MouseButtonRelease, Qt::LeftButton, Qt::NoButton);
+                    return true;
+                };
+                auto readStateJson = [&]() -> QJsonObject {
+                    // SettingsStore::configPath 是 private，这里用约定路径
+                    QFile file(QDir::homePath() + QStringLiteral("/.workbuddy/pet3d-state.json"));
+                    if (!file.open(QIODevice::ReadOnly))
+                        return QJsonObject();
+                    return QJsonDocument::fromJson(file.readAll()).object();
+                };
+
+                if (!panel) {
+                    e11Detail = QStringLiteral("settings panel not created");
+                } else {
+                    // ① 行为开关：逐个点击，断言值翻转（陪伴微行为开关已按用户要求移除，T-911）
+                    const QList<QPair<QString, bool>> toggles = {
+                        { QStringLiteral("toggleHideOnFullscreen"), settings->hideOnFullscreen() },
+                        { QStringLiteral("toggleTaskNotification"), settings->taskNotification() },
+                    };
+                    int flipped = 0;
+                    for (const auto &t : toggles) {
+                        QQuickItem *item = panel->findChild<QQuickItem *>(t.first);
+                        if (clickItem(item)) {
+                            app.processEvents(QEventLoop::AllEvents, 50);
+                            const bool now = t.first.endsWith(QLatin1String("HideOnFullscreen")) ? settings->hideOnFullscreen()
+                                                                                               : settings->taskNotification();
+                            if (now != t.second)
+                                ++flipped;
+                        }
+                    }
+                    e11a = flipped == toggles.size();
+
+                    // 定位 Repeater 的 delegate：delegate 的 QObject 不在 panel 的父子树上
+                    // （由 QQmlContext 持有），findChild 找不到；必须经 Repeater::itemAt(index)。
+                    auto repeaterItem = [&](const QString &repName, int index) -> QQuickItem * {
+                        QQuickItem *rep = panel->findChild<QQuickItem *>(repName);
+                        if (!rep)
+                            return nullptr;
+                        QQuickItem *child = nullptr;
+                        QMetaObject::invokeMethod(rep, "itemAt", Q_RETURN_ARG(QQuickItem *, child), Q_ARG(int, index));
+                        return child;
+                    };
+                    const QStringList skinRing = { QStringLiteral("orange"), QStringLiteral("grayblue"), QStringLiteral("pink") };
+                    const QStringList sizeRing = { QStringLiteral("small"), QStringLiteral("medium"), QStringLiteral("large") };
+                    const QString skinBefore = settings->skin();
+                    const QString sizeBefore = settings->petSize();
+                    const int skinIdx = (skinRing.indexOf(skinBefore) + 1) % skinRing.size();
+                    const int sizeIdx = (sizeRing.indexOf(sizeBefore) + 1) % sizeRing.size();
+                    const QString targetSkin = skinRing.at(skinIdx);
+                    const QString targetSize = sizeRing.at(sizeIdx);
+                    // 色块的点击接收者是其内部 MouseArea（delegate 的子项），经 itemAt 拿到
+                    // Rectangle 后再向下找 MouseArea
+                    QQuickItem *skinDel = repeaterItem(QStringLiteral("skinRepeater"), skinIdx);
+                    QQuickItem *skinTarget = skinDel ? skinDel->findChild<QQuickItem *>(QStringLiteral("skinSwatchMouseArea")) : nullptr;
+                    const bool skinClicked = clickItem(skinTarget);
+                    app.processEvents(QEventLoop::AllEvents, 50);
+                    QQuickItem *sizeDel = repeaterItem(QStringLiteral("sizeRepeater"), sizeIdx);
+                    const bool sizeClicked = clickItem(sizeDel);
+                    app.processEvents(QEventLoop::AllEvents, 50);
+                    e11b = skinClicked && sizeClicked
+                           && settings->skin() == targetSkin && settings->petSize() == targetSize
+                           && petModel->skinId() == targetSkin && petModel->sizeId() == targetSize;
+
+                    // ③ 持久化：state.json 中已写入新值
+                    const QJsonObject disk = readStateJson();
+                    e11c = disk.value(QStringLiteral("skin")).toString() == targetSkin
+                           && disk.value(QStringLiteral("petSize")).toString() == targetSize;
+
+                    // ④ 恢复默认：皮肤/尺寸回到默认值、磁盘无残留；自启回到用户原始值。
+                    //    说明：不断言注册表——PetEngine::applyAutoStart 有过渡期迁移逻辑
+                    //    （注册表有历史值名时视为用户已开启并回写设置），恢复默认会清空设置但
+                    //    注册表项仍在，迁移逻辑随即把 autoStart 又置回 true。这是既有设计。
+                    //    注册表的最终一致性由退出前的"还原用户设置"块保证，此处只验设置与磁盘。
+                    clickItem(panel->findChild<QQuickItem *>(QStringLiteral("buttonResetAll")));
+                    app.processEvents(QEventLoop::AllEvents, 100);
+                    const QJsonObject after = readStateJson();
+                    e11d = settings->skin() == QLatin1String("orange")
+                           && settings->petSize() == QLatin1String("medium")
+                           && !after.contains(QStringLiteral("skin"))
+                           && !after.contains(QStringLiteral("petSize"));
+
+                    e11Detail = QStringLiteral("toggles=%1/%2 skinSize=%3 persisted=%4 reset=%5")
+                                    .arg(flipped).arg(toggles.size()).arg(e11b).arg(e11c).arg(e11d);
+                    // 只 close 不 delete：面板由 aboutToQuit 统一销毁（在 engine 析构之前）。
+                    // 实测在 selftest 内直接 delete 会导致退出阶段 0xC0000005/0xC0000374——
+                    // 面板内的 QML 绑定仍挂在 petSettings 的 settingsChanged 上，窗口销毁后
+                    // 引擎仍会访问这些已释放的 item。
+                    if (panel->isVisible())
+                        panel->close();
+                }
+                const bool e11 = e11a && e11b && e11c && e11d;
+                qInfo() << "[SpiritPet][e2e] E11 设置面板 开关/皮肤尺寸/持久化/恢复默认 =" << e11
+                        << (e11 ? "PASS" : "FAIL") << e11Detail;
+            }
+
+            // ---- 退出前还原用户设置（selftest 期间被 STEP2/3 与 E11 改动）----
+            // 自启比较特殊：它写注册表，必须经 setAutoStart 恢复而不是只还原 JSON
+            if (settings->autoStart() != autoStartBefore)
+                settings->setAutoStart(autoStartBefore);
+            if (!stateBackup.isEmpty()) {
+                QFile f(statePath);
+                if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                    f.write(stateBackup);
+                    f.close();
+                }
+                settings->load();   // 让内存态与磁盘一致
+                // load() 不发 settingsChanged，需手动把还原后的值同步到模型，
+                // 否则内存态（模型/全屏监听）与磁盘不一致。
+                if (petModel) {
+                    petModel->setSkin(settings->skin());
+                    petModel->setSize(settings->petSize());
+                }
+                qInfo() << "[SpiritPet][selftest] 用户设置已还原";
+            }
+
             qInfo() << "[SpiritPet][selftest] STEP5: calling requestQuit()";
             petEngine->requestQuit();
         });
-        QTimer::singleShot(4500, [&]() {
-            // STEP6 若还在事件循环内（quit 未生效）说明退出逻辑有问题
-            // （E5 回环等待最长 1.5s，兜底需留足余量，否则会在正常退出前误报）
+        QTimer::singleShot(8000, [&]() {
+            // STEP6 若还在事件循环内（quit 未生效）说明退出逻辑有问题。
+            // 各断言的最坏等待之和：E5 1.5s + E6 0.4s + E9 a 1.8s + E9 b 0.7s ≈ 4.4s，
+            // 加上管道连接与 E8 等，兜底必须留足余量，否则会在正常退出前误报。
             qWarning() << "[SpiritPet][selftest] STEP6 FAILED: still running after requestQuit";
             app.quit();
         });

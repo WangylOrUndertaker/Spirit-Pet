@@ -46,3 +46,9 @@ Thumbs.db
 # 敏息文件（禁止入库）
 *_token*
 *secret*
+
+# Python 缓存
+__pycache__/
+
+# 安装包输出
+dist/
