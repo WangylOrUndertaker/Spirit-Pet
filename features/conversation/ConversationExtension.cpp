@@ -84,12 +84,24 @@ void ConversationExtension::applyConfigToClient()
 {
     if (!m_llm || !m_creds)
         return;
-    LlmConfig cfg;
-    cfg.baseUrl = apiBaseUrl();
-    cfg.model = apiModel();
     const auto key = m_creds->get(apiKeyCredKey());
-    cfg.apiKey = key.value_or(QString());
-    m_apiKeySet = !cfg.apiKey.isEmpty();
+    m_apiKeySet = key.has_value() && !key->isEmpty();
+
+    // 内置默认通道（T-209）：用户没有自己的可用配置时，自动落到免密钥的默认通道，
+    // 保证"装好就能聊"；用户一旦配置了自己的接口，以下分支不会命中，完全按用户的配置走。
+    const bool userConfigComplete = !m_baseUrlCache.isEmpty() && !m_modelCache.isEmpty() && m_apiKeySet;
+    LlmConfig cfg;
+    if (userConfigComplete) {
+        cfg.baseUrl = m_baseUrlCache;
+        cfg.model = m_modelCache;
+        cfg.apiKey = *key;
+        m_usingDefault = false;
+    } else {
+        cfg.baseUrl = defaultBaseUrl();
+        cfg.model = defaultModel();
+        cfg.authOptional = true;     // 免密钥端点：isComplete() 不要求 apiKey
+        m_usingDefault = true;
+    }
     m_llm->setConfig(cfg);
     emit configChanged();
 }
@@ -100,23 +112,11 @@ void ConversationExtension::saveApiConfig(const QString &baseUrl, const QString 
         m_creds->set(apiKeyCredKey(), apiKey.trimmed());
     // baseUrl / model 存在扩展自己的设置节点里（不侵入 SettingsStore 的接口面；
     // 它们随对话历史一起持久化，语义上属于本扩展的私有状态）
-    QJsonObject root;
-    {
-        QFile f(storagePath());
-        if (f.open(QIODevice::ReadOnly))
-            root = QJsonDocument::fromJson(f.readAll()).object();
-    }
-    root.insert(QStringLiteral("baseUrl"), baseUrl.trimmed());
-    root.insert(QStringLiteral("model"), model.trimmed());
-    root.insert(QStringLiteral("backupModel"), m_backupModelCache);
-    root.insert(QStringLiteral("backupBaseUrl"), m_backupBaseUrlCache);
-    root.insert(QStringLiteral("messages"), m_history);
-    QDir().mkpath(QFileInfo(storagePath()).absolutePath());
-    QSaveFile out(storagePath());
-    if (out.open(QIODevice::WriteOnly)) {
-        out.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
-        out.commit();
-    }
+    // 必须同时更新内存缓存：只写文件不更新缓存，会导致"文件是对的、运行时却读到旧值/空值"
+    // （曾出现设置页保存后 baseUrl/model 在内存中变空、界面显示走默认通道的回归）。
+    m_baseUrlCache = baseUrl.trimmed();
+    m_modelCache = model.trimmed();
+    save();
     applyConfigToClient();
 }
 

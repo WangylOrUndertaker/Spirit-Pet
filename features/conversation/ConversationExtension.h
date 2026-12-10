@@ -43,8 +43,15 @@ class ConversationExtension : public QObject, public IFeature
     Q_PROPERTY(bool fallbackUsed READ fallbackUsed NOTIFY configChanged)   // 本次会话是否已切到备用通道
     Q_PROPERTY(QString fallbackModel READ fallbackModel NOTIFY configChanged)
     Q_PROPERTY(QString fallbackBaseUrl READ fallbackBaseUrl NOTIFY configChanged)
+    Q_PROPERTY(bool usingDefault READ usingDefault NOTIFY configChanged)   // 当前是否走内置默认（免费）通道
+    Q_PROPERTY(QString defaultModel READ defaultModel CONSTANT)            // 内置默认通道的模型名（设置页展示用）
 
 public:
+    // 内置默认通道（T-209）：免密钥的公共 AI 服务，开箱即用。
+    // 用户未配置自己的接口时自动启用；一旦在设置里填写了接口，即完全覆盖默认通道。
+    // 注意：公共端点无服务保障、对话内容会发往第三方——设置页必须如实告知，由用户决定是否改用自己的接口。
+    static QString defaultBaseUrl() { return QStringLiteral("https://text.pollinations.ai/openai"); }
+    static QString defaultModel() { return QStringLiteral("openai"); }
     // 情绪触发回调（组合根用 PetEngine::simulateClickInteraction / triggerConfused 等填充）
     using MoodTrigger = std::function<void(const QString &mood)>;
 
@@ -87,6 +94,7 @@ public:
     bool fallbackUsed() const { return m_fallbackActive; }
     QString fallbackModel() const { return m_backupModelCache; }
     QString fallbackBaseUrl() const { return m_backupBaseUrlCache; }
+    bool usingDefault() const { return m_usingDefault; }
 
     // 持久化文件路径（供 selftest 断言）
     static QString storagePath();
@@ -146,6 +154,7 @@ private:
     bool m_apiKeySet = false;
     bool m_fallbackActive = false;   // 当前请求是否走备用通道
     bool m_fallbackTried = false;    // 本轮对话是否已尝试过 fallback（避免循环重试）
+    bool m_usingDefault = false;     // 当前是否走内置默认（免费）通道
     QList<ChatMessage> m_lastContext;   // 最近一次发送的上下文（fallback 重发用）
 
     static constexpr int kMaxMessages = 50;

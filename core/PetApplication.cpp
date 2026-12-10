@@ -285,6 +285,7 @@ void PetApplication::handleCommand(const QString &line, QLocalSocket *client)
             reply["fallbackActive"] = m_conversation->fallbackUsed();
             reply["fallbackModel"] = m_conversation->fallbackModel();
             reply["fallbackBaseUrl"] = m_conversation->fallbackBaseUrl();
+            reply["usingDefault"] = m_conversation->usingDefault();
         } else {
             reply["present"] = false;
         }
@@ -311,6 +312,39 @@ void PetApplication::handleCommand(const QString &line, QLocalSocket *client)
             const QString model = parts.value(1).trimmed();
             const QString key = parts.value(2).trimmed();
             m_conversation->saveFallbackConfig(baseUrl, model, key);
+            reply["ok"] = true;
+        } else {
+            reply["ok"] = false;
+        }
+        writeJsonReply(client, reply);
+        return;
+    }
+
+    // conv-inject <role> | <content>：注入一条消息（不经网络、不消耗额度），仅用于自动化截图验证界面。
+    // 同时打开对话面板。返回注入前的历史长度，调用方可经 conv-truncate 恢复现场。
+    if (cmd == QStringLiteral("conv-inject")) {
+        QJsonObject reply;
+        reply["cmd"] = cmd;
+        if (m_conversation) {
+            const int sep = arg.indexOf(QStringLiteral("|"));
+            const QString role = (sep < 0 ? QStringLiteral("user") : arg.left(sep).trimmed());
+            const QString content = (sep < 0 ? arg : arg.mid(sep + 1).trimmed());
+            reply["before"] = m_conversation->injectMessageForTest(role, content);
+            m_conversation->openPanel();
+            reply["ok"] = true;
+        } else {
+            reply["ok"] = false;
+        }
+        writeJsonReply(client, reply);
+        return;
+    }
+
+    // conv-truncate <n>：把对话历史截断到前 n 条（配合 conv-inject 恢复用户真实对话记录）
+    if (cmd == QStringLiteral("conv-truncate")) {
+        QJsonObject reply;
+        reply["cmd"] = cmd;
+        if (m_conversation) {
+            m_conversation->truncateHistoryForTest(arg.trimmed().toInt());
             reply["ok"] = true;
         } else {
             reply["ok"] = false;

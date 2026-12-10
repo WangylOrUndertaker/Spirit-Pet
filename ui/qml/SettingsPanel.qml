@@ -131,8 +131,8 @@ ApplicationWindow {
                 onToggled: petSettings.setAutoStart(checked)
             }
 
-            // ---- AI 对话接口（T-205）----
-            // 与 WorkBuddy 无关联：由用户自行配置 OpenAI 兼容接口的地址/密钥/模型，可随时更换。
+            // ---- AI 对话接口（T-205 / T-209）----
+            // 开箱即用：未配置时自动使用内置的免费默认通道；在下方填写自己的接口后即完全覆盖默认通道。
             // 密钥只存 Windows 凭据管理器（C++ 侧），此处输入框不回显已保存的密钥。
             Text {
                 Layout.fillWidth: true
@@ -140,6 +140,18 @@ ApplicationWindow {
                 font.pixelSize: 14
                 font.bold: true
                 color: "#3B3F45"
+            }
+            // 如实告知当前实际生效的通道，避免"以为在用自己的接口、其实走的是默认通道"
+            Text {
+                objectName: "llmActiveChannelHint"
+                Layout.fillWidth: true
+                visible: conversation !== null
+                text: conversation && conversation.usingDefault
+                      ? "当前使用内置免费通道（开箱即用，无需配置）。对话内容会发送到第三方公共服务，且不保证服务稳定性；如需更稳定或更私密，请在下方填写自己的接口。"
+                      : "当前使用你自己配置的接口。"
+                color: conversation && conversation.usingDefault ? "#8A6D3B" : "#5A7F5A"
+                font.pixelSize: 11
+                wrapMode: TextEdit.Wrap
             }
             TextField {
                 objectName: "llmBaseUrlField"
@@ -163,6 +175,18 @@ ApplicationWindow {
                 onEditingFinished: if (conversation && text.length > 0) {
                     conversation.saveApiConfig(llmBaseUrlField.text, llmModelField.text, text)
                     text = ""
+                }
+            }
+            // 一键回到默认通道：清空自定义配置与密钥，重新落到内置免费通道
+            Button {
+                objectName: "llmUseDefaultButton"
+                text: "恢复内置免费通道"
+                visible: conversation !== null && (conversation.apiBaseUrl.length > 0 || conversation.apiKeySet)
+                onClicked: if (conversation) {
+                    conversation.clearApiKey()
+                    conversation.saveApiConfig("", "", "")
+                    llmBaseUrlField.text = ""
+                    llmModelField.text = ""
                 }
             }
 

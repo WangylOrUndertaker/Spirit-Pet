@@ -20,6 +20,7 @@
 #include <QQuickItem>
 #include <QScreen>
 #include <QTcpServer>
+#include <algorithm>
 
 #include "platform/SingleInstanceGuard.h"
 #include "integration/Scheduler.h"
@@ -911,17 +912,20 @@ int main(int argc, char *argv[])
                     app.processEvents(QEventLoop::AllEvents, 50);
                 }
                 const int after = conv ? conv->panelRequestCount() : -1;
-                // 子断言 2：对话窗口里的 ListView 必须真的渲染出消息气泡。
+                // 子断言 2：对话窗口里必须真的渲染出消息气泡，且气泡互不重叠。
                 // 曾因气泡 Rectangle 的 width/height 自引用 implicitWidth/Height（恒为 0），
-                // 消息在数据里存在但界面完全空白，用户以为"没发送成功"——数据对 ≠ 渲染对。
-                // 为使断言自洽：先清空历史并发送一条消息（走本地 mock 不依赖外网），
-                // 再断言 ListView.count > 0。
+                // 消息在数据里存在但界面完全空白（"没发送成功"）；后来又因行高引用了
+                // 恒为 0 的 implicitHeight，导致每行只有 8px、气泡全部层叠——数据对 ≠ 渲染对。
+                // 本断言注入两条消息后逐个检查 delegate 的几何：每个气泡高度 > 0，
+                // 且相邻气泡纵向不重叠（上一个的底边 ≤ 下一个的顶边）。
                 bool bubbles = false;
+                bool noOverlap = false;
                 int historyBefore = -1;
                 if (conv) {
-                    // 注入一条用户消息（不经网络、不消耗额度），断言气泡真的渲染出来；
+                    // 注入两条用户消息（不经网络、不消耗额度），断言气泡真的渲染出来且不层叠；
                     // 记录注入前长度，断言结束后恢复——selftest 不得破坏用户真实对话记录。
-                    historyBefore = conv->injectMessageForTest(QStringLiteral("user"), QStringLiteral("e14-probe"));
+                    historyBefore = conv->injectMessageForTest(QStringLiteral("user"), QStringLiteral("e14-probe-1"));
+                    conv->injectMessageForTest(QStringLiteral("assistant"), QStringLiteral("e14-probe-2"));
                     QDeadlineTimer dl2(1500);
                     QObject *listObj = nullptr;
                     while (!bubbles && !dl2.hasExpired()) {
@@ -934,13 +938,54 @@ int main(int argc, char *argv[])
                                     break;
                             }
                         }
-                        if (listObj)
-                            bubbles = listObj->property("count").toInt() > historyBefore;
+                        if (listObj) {
+                            // 对话列表是 Flickable + Column + Repeater：Column 的子项即每条消息的 delegate
+                            // （另含 1 个流式气泡占位，不可见时高度为 0）
+                            QQuickItem *column = listObj->findChild<QQuickItem *>(QStringLiteral("messageColumn"));
+                            if (column)
+                                bubbles = column->childItems().size() > historyBefore;
+                        }
+                    }
+                    // 几何检查：每个 delegate 的行高必须容纳其内部气泡（bubble.height ≤ 行高），
+                    // 且相邻行不重叠。只比较行高不够——行高被压成 8px 时行与行之间仍"不重叠"，
+                    // 但 33px 高的气泡会溢出行外、视觉上全部层叠（这正是用户报告的缺陷）。
+                    if (listObj) {
+                        QQuickItem *column = listObj->findChild<QQuickItem *>(QStringLiteral("messageColumn"));
+                        if (column) {
+                            QList<QQuickItem *> rows;
+                            for (QQuickItem *it : column->childItems()) {
+                                if (it->height() > 0.5)
+                                    rows.append(it);
+                            }
+                            std::sort(rows.begin(), rows.end(), [](QQuickItem *a, QQuickItem *b) {
+                                return a->y() < b->y();
+                            });
+                            noOverlap = rows.size() >= 2;
+                            QString geom;
+                            for (int i = 0; i < rows.size(); ++i) {
+                                QQuickItem *row = rows[i];
+                                // 找行内气泡（Rectangle 子项），其高度必须被行高完整容纳
+                                qreal bubbleH = 0;
+                                for (QQuickItem *c : row->childItems())
+                                    bubbleH = qMax(bubbleH, c->height());
+                                if (row->height() <= 0)
+                                    noOverlap = false;
+                                // 行高不足以容纳气泡 → 气泡溢出 → 层叠
+                                if (bubbleH > row->height() + 0.5)
+                                    noOverlap = false;
+                                // 相邻行纵向不得重叠
+                                if (i > 0 && rows[i - 1]->y() + rows[i - 1]->height() > row->y() + 0.5)
+                                    noOverlap = false;
+                                geom += QString("(y=%1,h=%2,bubble=%3) ").arg(row->y()).arg(row->height()).arg(bubbleH);
+                            }
+                            qInfo() << "[SpiritPet][e2e] E14 row geometry:" << geom << "rows=" << rows.size();
+                        }
                     }
                 }
-                const bool e14 = sent && conv && after == before + 1 && bubbles;
+                const bool e14 = sent && conv && after == before + 1 && bubbles && noOverlap;
                 qInfo() << "[SpiritPet][e2e] E14 点击弹出对话卡片 =" << e14 << (e14 ? "PASS" : "FAIL")
-                        << QString("(before=%1 after=%2 sent=%3 bubbles=%4)").arg(before).arg(after).arg(sent).arg(bubbles);
+                        << QString("(before=%1 after=%2 sent=%3 bubbles=%4 noOverlap=%5)")
+                               .arg(before).arg(after).arg(sent).arg(bubbles).arg(noOverlap);
                 // 恢复用户对话历史（撤掉 e14-probe 这条测试消息）
                 if (conv && historyBefore >= 0)
                     conv->truncateHistoryForTest(historyBefore);
