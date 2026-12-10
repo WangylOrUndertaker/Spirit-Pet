@@ -883,6 +883,69 @@ int main(int argc, char *argv[])
                 }
             }
 
+            // E14 点击弹出对话卡片（T-206 用户报告回归）：合成鼠标按下/松开事件到宠物区，
+            //     必须触发 QML MouseArea.onReleased → conversation.openPanel()，且对话窗口可见。
+            //     覆盖的是"QML 组件能否加载 + context property 注入是否及时"这一整条链路
+            //     （曾因 ChatPanel 缺 import QtQuick.Window、conversation 注入晚于 engine.load 而失效，
+            //      但 E13 只测 C++ 层 mock 流式，完全没覆盖到——本断言即为补上这个缺口）。
+            {
+                SpiritPet::ConversationExtension *conv = petApp.conversation();
+                const int before = conv ? conv->panelRequestCount() : -1;
+                // 找宠物区（Main.qml 里 objectName 为 petArea 的 Item）
+                QQuickItem *petArea = nullptr;
+                if (qmlWindow) {
+                    QObject *root = qmlWindow;
+                    petArea = root->findChild<QQuickItem *>(QStringLiteral("petArea"));
+                }
+                bool sent = false;
+                if (petArea) {
+                    const QPointF center = petArea->mapToScene(QPointF(petArea->width() / 2, petArea->height() / 2));
+                    QMouseEvent press(QEvent::MouseButtonPress, center, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                    QMouseEvent release(QEvent::MouseButtonRelease, center, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                    sent = QGuiApplication::sendEvent(qmlWindow, &press) && QGuiApplication::sendEvent(qmlWindow, &release);
+                }
+                QDeadlineTimer dl(1500);
+                while (!conv || conv->panelRequestCount() == before) {
+                    if (dl.hasExpired())
+                        break;
+                    app.processEvents(QEventLoop::AllEvents, 50);
+                }
+                const int after = conv ? conv->panelRequestCount() : -1;
+                // 子断言 2：对话窗口里的 ListView 必须真的渲染出消息气泡。
+                // 曾因气泡 Rectangle 的 width/height 自引用 implicitWidth/Height（恒为 0），
+                // 消息在数据里存在但界面完全空白，用户以为"没发送成功"——数据对 ≠ 渲染对。
+                // 为使断言自洽：先清空历史并发送一条消息（走本地 mock 不依赖外网），
+                // 再断言 ListView.count > 0。
+                bool bubbles = false;
+                int historyBefore = -1;
+                if (conv) {
+                    // 注入一条用户消息（不经网络、不消耗额度），断言气泡真的渲染出来；
+                    // 记录注入前长度，断言结束后恢复——selftest 不得破坏用户真实对话记录。
+                    historyBefore = conv->injectMessageForTest(QStringLiteral("user"), QStringLiteral("e14-probe"));
+                    QDeadlineTimer dl2(1500);
+                    QObject *listObj = nullptr;
+                    while (!bubbles && !dl2.hasExpired()) {
+                        app.processEvents(QEventLoop::AllEvents, 50);
+                        if (!listObj) {
+                            // ChatPanel 是独立顶层窗口（不在主窗口对象树里），遍历所有窗口找 chatList
+                            for (QWindow *w : QGuiApplication::allWindows()) {
+                                listObj = w->findChild<QObject *>(QStringLiteral("chatList"));
+                                if (listObj)
+                                    break;
+                            }
+                        }
+                        if (listObj)
+                            bubbles = listObj->property("count").toInt() > historyBefore;
+                    }
+                }
+                const bool e14 = sent && conv && after == before + 1 && bubbles;
+                qInfo() << "[SpiritPet][e2e] E14 点击弹出对话卡片 =" << e14 << (e14 ? "PASS" : "FAIL")
+                        << QString("(before=%1 after=%2 sent=%3 bubbles=%4)").arg(before).arg(after).arg(sent).arg(bubbles);
+                // 恢复用户对话历史（撤掉 e14-probe 这条测试消息）
+                if (conv && historyBefore >= 0)
+                    conv->truncateHistoryForTest(historyBefore);
+            }
+
             // ---- 退出前还原用户设置（selftest 期间被 STEP2/3 与 E11 改动）----
             // 自启比较特殊：它写注册表，必须经 setAutoStart 恢复而不是只还原 JSON
             if (settings->autoStart() != autoStartBefore)

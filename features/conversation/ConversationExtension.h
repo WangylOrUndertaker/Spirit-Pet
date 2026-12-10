@@ -36,10 +36,13 @@ class ConversationExtension : public QObject, public IFeature
     Q_PROPERTY(QString streamingText READ streamingText NOTIFY streamingChanged)
     Q_PROPERTY(QString lastError READ lastError NOTIFY errorChanged)
     Q_PROPERTY(bool configured READ configured NOTIFY configChanged)
-    Q_PROPERTY(QJsonArray messages READ messages NOTIFY messagesChanged)   // 每项 {role, content}
+    Q_PROPERTY(QVariantList messages READ messages NOTIFY messagesChanged)   // 每项 {role, content}
     Q_PROPERTY(QString apiBaseUrl READ apiBaseUrl NOTIFY configChanged)
     Q_PROPERTY(QString apiModel READ apiModel NOTIFY configChanged)
     Q_PROPERTY(bool apiKeySet READ apiKeySet NOTIFY configChanged)
+    Q_PROPERTY(bool fallbackUsed READ fallbackUsed NOTIFY configChanged)   // 本次会话是否已切到备用通道
+    Q_PROPERTY(QString fallbackModel READ fallbackModel NOTIFY configChanged)
+    Q_PROPERTY(QString fallbackBaseUrl READ fallbackBaseUrl NOTIFY configChanged)
 
 public:
     // 情绪触发回调（组合根用 PetEngine::simulateClickInteraction / triggerConfused 等填充）
@@ -66,6 +69,8 @@ public:
 
     // 配置保存（设置面板调用）：apiKey 非空时才写入凭据管理器（空 = 保持原值）
     Q_INVOKABLE void saveApiConfig(const QString &baseUrl, const QString &model, const QString &apiKey);
+    // 备用通道（主 key 额度用尽时自动切换；key 直接计费）：参数为空 = 保持原值
+    Q_INVOKABLE void saveFallbackConfig(const QString &baseUrl, const QString &model, const QString &apiKey);
     // 清除已保存的密钥
     Q_INVOKABLE void clearApiKey();
 
@@ -74,16 +79,26 @@ public:
     QString streamingText() const { return m_streamingText; }
     QString lastError() const { return m_lastError; }
     bool configured() const;
-    QJsonArray messages() const;
+    QJsonArray messagesJson() const;    // 原始 JSON 数组（命令通道/持久化用）
+    QVariantList messages() const;      // QML ListView 可直接使用的数组（每项 QVariantMap）
     QString apiBaseUrl() const;
     QString apiModel() const;
     bool apiKeySet() const;
+    bool fallbackUsed() const { return m_fallbackActive; }
+    QString fallbackModel() const { return m_backupModelCache; }
+    QString fallbackBaseUrl() const { return m_backupBaseUrlCache; }
 
     // 持久化文件路径（供 selftest 断言）
     static QString storagePath();
 
     // 诊断：openPanel() 被调用的累计次数（确认 QML→C++ 调用链是否通畅）
     int panelRequestCount() const { return m_panelRequestCount; }
+
+    // 测试钩子：直接向历史注入一条消息（不经网络），供 selftest 验证气泡渲染。
+    // 返回注入前的历史长度，供调用方恢复（selftest 不得破坏用户真实对话记录）。
+    Q_INVOKABLE int injectMessageForTest(const QString &role, const QString &content);
+    // 测试钩子：把历史截断到指定长度（配合 injectMessageForTest 恢复现场）
+    Q_INVOKABLE void truncateHistoryForTest(int length);
 
 signals:
     void busyChanged();
@@ -107,8 +122,10 @@ private:
     void load();
     void save();
     void applyConfigToClient();
+    bool applyFallbackConfig();          // 切到备用通道；返回 false = 无可用备用配置
     void appendMessage(const QString &role, const QString &content);
     QString detectMood(const QString &reply) const;
+    bool isQuotaError(const QString &msg) const;   // 判断是否"额度用尽"（触发 fallback 的条件）
 
     ILlmClient *m_llm = nullptr;
     ICredentialStore *m_creds = nullptr;
@@ -117,6 +134,8 @@ private:
     QJsonArray m_history;         // [{role, content}]，只保留最近 kMaxMessages 条
     QString m_baseUrlCache;       // 本扩展私有的接口配置（随对话历史一起持久化）
     QString m_modelCache;
+    QString m_backupModelCache;   // 备用通道模型名
+    QString m_backupBaseUrlCache; // 备用通道接口地址（计费接口与 plan 接口路径不同）
     QString m_streamingText;      // 正在生成的回复（逐字增长）
     QString m_lastError;
     int m_activeRequest = 0;      // 进行中的请求 id；0 表示无
@@ -125,9 +144,13 @@ private:
     bool m_enabled = false;
     bool m_initialized = false;
     bool m_apiKeySet = false;
+    bool m_fallbackActive = false;   // 当前请求是否走备用通道
+    bool m_fallbackTried = false;    // 本轮对话是否已尝试过 fallback（避免循环重试）
+    QList<ChatMessage> m_lastContext;   // 最近一次发送的上下文（fallback 重发用）
 
     static constexpr int kMaxMessages = 50;
     static QString apiKeyCredKey() { return QStringLiteral("llm.apiKey"); }
+    static QString backupKeyCredKey() { return QStringLiteral("llm.apiKey.backup"); }
 };
 
 } // namespace SpiritPet

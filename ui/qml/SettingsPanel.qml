@@ -166,6 +166,40 @@ ApplicationWindow {
                 }
             }
 
+            // ---- 备用通道（主 key 额度用尽时自动切换；直接计费）----
+            Text {
+                Layout.fillWidth: true
+                Layout.topMargin: 8
+                text: "备用通道（额度用尽时自动切换，按量计费）"
+                font.pixelSize: 13
+                font.bold: true
+                color: "#3B3F45"
+            }
+            TextField {
+                objectName: "llmFallbackBaseUrlField"
+                Layout.fillWidth: true
+                placeholderText: "备用接口地址，如 https://ark.cn-beijing.volces.com/api/v3"
+                text: conversation ? conversation.fallbackBaseUrl : ""
+                onEditingFinished: if (conversation) conversation.saveFallbackConfig(text, llmFallbackModelField.text, "")
+            }
+            TextField {
+                objectName: "llmFallbackModelField"
+                Layout.fillWidth: true
+                placeholderText: "备用模型名称（以服务商提供的接入点为准）"
+                text: conversation ? conversation.fallbackModel : ""
+                onEditingFinished: if (conversation) conversation.saveFallbackConfig(llmFallbackBaseUrlField.text, text, "")
+            }
+            TextField {
+                objectName: "llmFallbackKeyField"
+                Layout.fillWidth: true
+                placeholderText: "备用 API Key（留空保持不变）"
+                echoMode: TextInput.Password
+                onEditingFinished: if (conversation && text.length > 0) {
+                    conversation.saveFallbackConfig(llmFallbackBaseUrlField.text, llmFallbackModelField.text, text)
+                    text = ""
+                }
+            }
+
             Item { Layout.preferredHeight: 8 }
 
             RowLayout {

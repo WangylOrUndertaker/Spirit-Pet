@@ -108,6 +108,8 @@ void ConversationExtension::saveApiConfig(const QString &baseUrl, const QString 
     }
     root.insert(QStringLiteral("baseUrl"), baseUrl.trimmed());
     root.insert(QStringLiteral("model"), model.trimmed());
+    root.insert(QStringLiteral("backupModel"), m_backupModelCache);
+    root.insert(QStringLiteral("backupBaseUrl"), m_backupBaseUrlCache);
     root.insert(QStringLiteral("messages"), m_history);
     QDir().mkpath(QFileInfo(storagePath()).absolutePath());
     QSaveFile out(storagePath());
@@ -125,11 +127,72 @@ void ConversationExtension::clearApiKey()
     applyConfigToClient();
 }
 
+// ---- 备用通道 ----
+
+void ConversationExtension::saveFallbackConfig(const QString &baseUrl, const QString &model, const QString &apiKey)
+{
+    if (m_creds && !apiKey.isEmpty())
+        m_creds->set(backupKeyCredKey(), apiKey.trimmed());
+    if (!baseUrl.isEmpty())
+        m_backupBaseUrlCache = baseUrl.trimmed();
+    m_backupModelCache = model.trimmed();
+    save();
+    emit configChanged();
+}
+
+bool ConversationExtension::isQuotaError(const QString &msg) const
+{
+    // 注意：中文必须用 QStringLiteral（UTF-16）；QLatin1String 按 Latin-1 单字节解释，
+    // 与 UTF-16 的 QString 永远比较不相等（曾导致 fallback 永远不触发）。
+    return msg.contains(QStringLiteral("额度"), Qt::CaseInsensitive)
+        || msg.contains(QLatin1String("quota"), Qt::CaseInsensitive)
+        || msg.contains(QLatin1String("429"), Qt::CaseInsensitive);
+}
+
+// 切换到备用 key + 备用模型，重发最近一次请求的上下文。
+// 返回 false 表示没有可用的备用配置（未设置备用 key 或模型）。
+bool ConversationExtension::applyFallbackConfig()
+{
+    if (!m_llm || !m_creds)
+        return false;
+    const auto backupKey = m_creds->get(backupKeyCredKey());
+    const bool keyOk = backupKey.has_value() && !backupKey->isEmpty();
+    if (!keyOk || m_backupModelCache.isEmpty())
+        return false;
+
+    LlmConfig cfg;
+    // 备用通道地址独立配置（计费接口与 plan 接口路径不同）；未配置时回落到主地址
+    cfg.baseUrl = m_backupBaseUrlCache.isEmpty() ? apiBaseUrl() : m_backupBaseUrlCache;
+    cfg.model = m_backupModelCache;
+    cfg.apiKey = *backupKey;
+    m_llm->setConfig(cfg);
+    m_fallbackActive = true;
+    m_fallbackTried = true;
+    emit configChanged();
+
+    // 重发同一批上下文（用户消息已入列，不重复 append）
+    m_lastError.clear();
+    emit errorChanged();
+    m_streamingText.clear();
+    m_busy = true;
+    emit busyChanged();
+    m_activeRequest = m_llm->chat(m_lastContext);
+    if (m_activeRequest == 0) {
+        m_busy = false;
+        emit busyChanged();
+        m_lastError = QStringLiteral("备用通道请求未能发出");
+        emit errorChanged();
+        return false;
+    }
+    return true;
+}
+
 void ConversationExtension::load()
 {
     m_history = QJsonArray();
     m_baseUrlCache.clear();
     m_modelCache.clear();
+    m_backupModelCache.clear();
 
     QFile f(storagePath());
     if (!f.open(QIODevice::ReadOnly))
@@ -140,6 +203,8 @@ void ConversationExtension::load()
     const QJsonObject root = doc.object();
     m_baseUrlCache = root.value(QStringLiteral("baseUrl")).toString();
     m_modelCache = root.value(QStringLiteral("model")).toString();
+    m_backupModelCache = root.value(QStringLiteral("backupModel")).toString();
+    m_backupBaseUrlCache = root.value(QStringLiteral("backupBaseUrl")).toString();
     m_history = root.value(QStringLiteral("messages")).toArray();
 }
 
@@ -148,6 +213,8 @@ void ConversationExtension::save()
     QJsonObject root;
     root.insert(QStringLiteral("baseUrl"), m_baseUrlCache);
     root.insert(QStringLiteral("model"), m_modelCache);
+    root.insert(QStringLiteral("backupModel"), m_backupModelCache);
+    root.insert(QStringLiteral("backupBaseUrl"), m_backupBaseUrlCache);
     root.insert(QStringLiteral("messages"), m_history);
     QDir().mkpath(QFileInfo(storagePath()).absolutePath());
     QSaveFile out(storagePath());
@@ -177,9 +244,25 @@ bool ConversationExtension::configured() const
     return m_enabled && m_llm && m_llm->isConfigured();
 }
 
-QJsonArray ConversationExtension::messages() const
+QJsonArray ConversationExtension::messagesJson() const
 {
     return m_history;
+}
+
+// QJsonArray 不能直接作为 ListView 的 model（Qt 会把它当作单个对象），
+// 必须转成 QVariantList —— 每个元素是 QVariantMap，QML 里用 modelData.role 访问。
+QVariantList ConversationExtension::messages() const
+{
+    QVariantList list;
+    list.reserve(m_history.size());
+    for (const QJsonValue &v : m_history) {
+        const QJsonObject o = v.toObject();
+        QVariantMap item;
+        item.insert(QStringLiteral("role"), o.value(QStringLiteral("role")).toString());
+        item.insert(QStringLiteral("content"), o.value(QStringLiteral("content")).toString());
+        list.append(item);
+    }
+    return list;
 }
 
 // ---- 对话 ----
@@ -226,9 +309,11 @@ bool ConversationExtension::sendMessage(const QString &text)
 
     m_streamingText.clear();
     m_busy = true;
+    m_fallbackTried = false;     // 新一轮对话：允许再次尝试备用通道
     emit busyChanged();
     emit streamingChanged();
 
+    m_lastContext = context;
     m_activeRequest = m_llm->chat(context);
     if (m_activeRequest == 0) {
         m_busy = false;
@@ -278,6 +363,12 @@ void ConversationExtension::onFinished(int requestId, const QString &fullText)
     emit busyChanged();
     emit streamingChanged();
 
+    // 本轮对话结束：切回主通道（下轮优先用 plan 额度，用尽再落回备用）
+    if (m_fallbackActive) {
+        m_fallbackActive = false;
+        applyConfigToClient();
+    }
+
     // 情绪联动：按回复内容触发宠物动画
     if (m_moodTrigger) {
         const QString mood = detectMood(fullText);
@@ -291,6 +382,11 @@ void ConversationExtension::onFailed(int requestId, const QString &message)
     if (requestId != m_activeRequest)
         return;
     m_activeRequest = 0;
+
+    // 主通道额度用尽 → 自动切备用通道重发（仅一次，避免循环）
+    if (!m_fallbackTried && isQuotaError(message) && applyFallbackConfig())
+        return;
+
     m_streamingText.clear();
     m_busy = false;
     m_lastError = message;
@@ -299,6 +395,21 @@ void ConversationExtension::onFailed(int requestId, const QString &message)
     emit errorChanged();
     if (m_moodTrigger)
         m_moodTrigger(QStringLiteral("confused"));
+}
+
+int ConversationExtension::injectMessageForTest(const QString &role, const QString &content)
+{
+    const int before = m_history.size();
+    appendMessage(role, content);
+    return before;
+}
+
+void ConversationExtension::truncateHistoryForTest(int length)
+{
+    while (m_history.size() > length)
+        m_history.removeAt(m_history.size() - 1);
+    save();
+    emit messagesChanged();
 }
 
 void ConversationExtension::appendMessage(const QString &role, const QString &content)

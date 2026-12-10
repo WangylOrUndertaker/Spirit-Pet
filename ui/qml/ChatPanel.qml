@@ -38,6 +38,7 @@ Window {
             clip: true
 
             ListView {
+                id: chatList
                 objectName: "chatList"
                 anchors.fill: parent
                 spacing: 6
@@ -47,7 +48,7 @@ Window {
                 onHeightChanged: positionViewAtEnd()
 
                 delegate: Item {
-                    width: ListView.view.width
+                    width: chatList.width
                     height: bubble.implicitHeight + 8
 
                     // 三种消息样式：用户右对齐（品牌色）/ 助手左对齐（浅灰）/ 流式临时气泡
@@ -57,8 +58,11 @@ Window {
                         id: bubble
                         anchors.right: mine ? parent.right : undefined
                         anchors.left: mine ? undefined : parent.left
-                        width: Math.min(implicitWidth, ListView.view.width * 0.82)
-                        height: implicitHeight
+                        // 尺寸由 Text 内容决定：Rectangle 自身没有 implicitWidth/Height（恒为 0），
+                        // 旧版写 `width: Math.min(implicitWidth, ...)` + `height: implicitHeight`
+                        // 是自引用——气泡永远是 0×0，消息看起来"没发送"。
+                        width: Math.min(bubbleText.implicitWidth + 20, chatList.width * 0.82)
+                        height: bubbleText.implicitHeight + 16
                         radius: 10
                         color: mine ? "#E8833A" : "#F3F4F6"
                         // 用户气泡的小尾巴省略（简化）；助手气泡左侧留视觉锚点
@@ -73,6 +77,7 @@ Window {
                             z: 1
                         }
                         Text {
+                            id: bubbleText
                             anchors.fill: parent
                             anchors.margins: 8
                             text: modelData.content
@@ -86,19 +91,20 @@ Window {
 
                 // 流式回复中的临时气泡（不进入 model，直到完成）
                 footer: Item {
-                    width: ListView.view.width
-                    height: conversation && (conversation.busy || conversation.streamingText.length > 0)
-                           ? streamingBubble.implicitHeight + 8 : 0
-                    visible: height > 0
+                    width: chatList.width
+                    height: streamingText.implicitHeight + 24
+                    visible: conversation && (conversation.busy || conversation.streamingText.length > 0)
 
                     Rectangle {
                         id: streamingBubble
                         anchors.left: parent.left
-                        width: Math.min(implicitWidth, parent.width * 0.82)
-                        height: implicitHeight
+                        // 尺寸由 Text 决定（Rectangle 的 implicitWidth/Height 恒为 0，不能自引用）
+                        width: Math.min(streamingText.implicitWidth + 20, parent.width * 0.82)
+                        height: streamingText.implicitHeight + 16
                         radius: 10
                         color: "#F3F4F6"
                         Text {
+                            id: streamingText
                             anchors.fill: parent
                             anchors.margins: 8
                             text: (conversation ? conversation.streamingText : "") + (conversation && conversation.busy ? "▍" : "")
@@ -111,13 +117,22 @@ Window {
             }
         }
 
-        // ---- 错误提示 ----
+        // ---- 状态行：发送中/错误，让用户清楚知道当前发生了什么 ----
+        // 旧版只有一行红色小字，用户不知道"发出去了没有"；现在显式区分三种状态。
         Text {
-            objectName: "chatError"
+            objectName: "chatStatus"
             Layout.fillWidth: true
-            visible: conversation && conversation.lastError.length > 0
-            text: conversation ? conversation.lastError : ""
-            color: "#D96C6C"
+            visible: conversation && (conversation.busy || conversation.lastError.length > 0)
+            text: {
+                if (!conversation)
+                    return ""
+                if (conversation.busy)
+                    return "⏳ 已发送，灵宠正在思考…"
+                if (conversation.lastError.length > 0)
+                    return "⚠ " + conversation.lastError
+                return ""
+            }
+            color: conversation && conversation.busy ? "#8A8F98" : "#D96C6C"
             font.pixelSize: theme.fontCaption
             wrapMode: TextEdit.Wrap
         }
@@ -129,15 +144,17 @@ Window {
             spacing: 8
 
             TextField {
+                id: chatInput
                 objectName: "chatInput"
                 Layout.fillWidth: true
                 placeholderText: conversation && conversation.configured
                                   ? "跟灵宠说点什么…（Enter 发送）" : "尚未配置 AI 接口，请先在设置里填写"
-                enabled: conversation && conversation.configured && !conversation.busy
+                enabled: conversation && conversation.configured
+                // 发送失败（未配置/正忙/空文本）时保留输入内容，不静默吞掉用户打的字
                 onAccepted: {
                     if (conversation && text.length > 0) {
-                        conversation.sendMessage(text)
-                        text = ""
+                        if (conversation.sendMessage(text))
+                            text = ""
                     }
                 }
             }
@@ -148,8 +165,8 @@ Window {
                 enabled: conversation && conversation.configured && !conversation.busy
                        && chatInput.text.length > 0
                 onClicked: {
-                    conversation.sendMessage(chatInput.text)
-                    chatInput.text = ""
+                    if (conversation.sendMessage(chatInput.text))
+                        chatInput.text = ""
                 }
             }
 

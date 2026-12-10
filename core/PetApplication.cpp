@@ -281,7 +281,10 @@ void PetApplication::handleCommand(const QString &line, QLocalSocket *client)
             reply["busy"] = m_conversation->busy();
             reply["streamingText"] = m_conversation->streamingText();
             reply["lastError"] = m_conversation->lastError();
-            reply["messageCount"] = m_conversation->messages().size();
+            reply["messageCount"] = m_conversation->messagesJson().size();
+            reply["fallbackActive"] = m_conversation->fallbackUsed();
+            reply["fallbackModel"] = m_conversation->fallbackModel();
+            reply["fallbackBaseUrl"] = m_conversation->fallbackBaseUrl();
         } else {
             reply["present"] = false;
         }
@@ -294,6 +297,24 @@ void PetApplication::handleCommand(const QString &line, QLocalSocket *client)
         QJsonObject reply;
         reply["cmd"] = cmd;
         reply["ok"] = m_conversation ? m_conversation->sendMessage(arg) : false;
+        writeJsonReply(client, reply);
+        return;
+    }
+
+    // conv-fallback <baseUrl> | <model> | <key>：写入备用通道配置（自动化配置用）
+    if (cmd == QStringLiteral("conv-fallback")) {
+        QJsonObject reply;
+        reply["cmd"] = cmd;
+        if (m_conversation) {
+            const QStringList parts = arg.split(QStringLiteral("|"));
+            const QString baseUrl = parts.value(0).trimmed();
+            const QString model = parts.value(1).trimmed();
+            const QString key = parts.value(2).trimmed();
+            m_conversation->saveFallbackConfig(baseUrl, model, key);
+            reply["ok"] = true;
+        } else {
+            reply["ok"] = false;
+        }
         writeJsonReply(client, reply);
         return;
     }
