@@ -199,6 +199,31 @@ void PetApplication::handleCommand(const QString &line, QLocalSocket *client)
         return;
     }
 
+    // open-settings：打开设置面板（自动化截图/验证用；等价于右键菜单"打开设置"）
+    if (cmd == QStringLiteral("open-settings")) {
+        QJsonObject reply;
+        reply["ok"] = true;
+        reply["cmd"] = cmd;
+        writeJsonReply(client, reply);
+        if (m_engine)
+            m_engine->openSettings();
+        return;
+    }
+
+    // open-chat：打开对话面板（自动化验证用；等价于右键菜单"打开对话"）。
+    // T-213 之后单击宠物不再弹对话卡片，E14 改走这条与菜单项等价、又不依赖 GUI 点击的路径。
+    if (cmd == QStringLiteral("open-chat")) {
+        QJsonObject reply;
+        reply["ok"] = m_conversation != nullptr;
+        reply["cmd"] = cmd;
+        if (m_conversation) {
+            m_conversation->openPanel();
+            reply["panelRequestCount"] = m_conversation->panelRequestCount();
+        }
+        writeJsonReply(client, reply);
+        return;
+    }
+
     // cred-probe <key>：读取由组合根注入的凭据读取器（不暴露 secret 本身，只报告存在性与长度）。
     // 供 E2E 验证"进程 A 写入 → 进程 B（宠物）可读"的跨进程持久化。
     if (cmd == QStringLiteral("cred-probe")) {
@@ -286,6 +311,9 @@ void PetApplication::handleCommand(const QString &line, QLocalSocket *client)
             reply["fallbackModel"] = m_conversation->fallbackModel();
             reply["fallbackBaseUrl"] = m_conversation->fallbackBaseUrl();
             reply["usingDefault"] = m_conversation->usingDefault();
+            reply["customEnabled"] = m_conversation->customEnabled();
+            reply["customReady"] = m_conversation->customReady();
+            reply["customDirty"] = m_conversation->customDirty();
         } else {
             reply["present"] = false;
         }
@@ -298,6 +326,69 @@ void PetApplication::handleCommand(const QString &line, QLocalSocket *client)
         QJsonObject reply;
         reply["cmd"] = cmd;
         reply["ok"] = m_conversation ? m_conversation->sendMessage(arg) : false;
+        writeJsonReply(client, reply);
+        return;
+    }
+
+    // conv-custom <0|1>：打开/关闭"使用自定义接口"开关（自动化验证用）
+    if (cmd == QStringLiteral("conv-custom")) {
+        QJsonObject reply;
+        reply["cmd"] = cmd;
+        if (m_conversation) {
+            m_conversation->setCustomEnabled(arg.trimmed() != QStringLiteral("0"));
+            reply["ok"] = true;
+            reply["customEnabled"] = m_conversation->customEnabled();
+            reply["usingDefault"] = m_conversation->usingDefault();
+        } else {
+            reply["ok"] = false;
+        }
+        writeJsonReply(client, reply);
+        return;
+    }
+
+    // conv-import <path>：从配置文件导入自定义接口（不经界面；自动化验证用）
+    if (cmd == QStringLiteral("conv-import")) {
+        QJsonObject reply;
+        reply["cmd"] = cmd;
+        if (m_conversation) {
+            reply["ok"] = m_conversation->importCustomConfig(arg.trimmed());
+            reply["customDirty"] = m_conversation->customDirty();
+            reply["importError"] = m_conversation->importError();
+        } else {
+            reply["ok"] = false;
+        }
+        writeJsonReply(client, reply);
+        return;
+    }
+
+    // conv-fallback-switch <0|1>：备用通道开关（T-212；默认关闭 = 额度用尽只报错不切换）
+    if (cmd == QStringLiteral("conv-fallback-switch")) {
+        QJsonObject reply;
+        reply["cmd"] = cmd;
+        if (m_conversation) {
+            m_conversation->setFallbackEnabled(arg.trimmed() != QStringLiteral("0"));
+            reply["ok"] = true;
+            reply["fallbackEnabled"] = m_conversation->fallbackEnabled();
+            reply["fallbackReady"] = m_conversation->fallbackReady();
+        } else {
+            reply["ok"] = false;
+        }
+        writeJsonReply(client, reply);
+        return;
+    }
+
+    // conv-save：保存已导入的自定义配置（等价于设置页的"保存"按钮；自动化验证用）
+    if (cmd == QStringLiteral("conv-save")) {
+        QJsonObject reply;
+        reply["cmd"] = cmd;
+        if (m_conversation) {
+            m_conversation->saveApiConfig(m_conversation->apiBaseUrl(), m_conversation->apiModel(), "");
+            reply["ok"] = true;
+            reply["customDirty"] = m_conversation->customDirty();
+            reply["customReady"] = m_conversation->customReady();
+        } else {
+            reply["ok"] = false;
+        }
         writeJsonReply(client, reply);
         return;
     }

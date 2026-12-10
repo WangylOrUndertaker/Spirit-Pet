@@ -22,7 +22,7 @@ Window {
     minimumHeight: 360
     title: "和灵宠聊聊"
     color: "#FFFFFF"
-    flags: Qt.Window | Qt.WindowTitleHint | Qt.WindowCloseButtonHint | Qt.WindowStaysOnTopHint
+    flags: Qt.Window | Qt.WindowTitleHint | Qt.WindowCloseButtonHint | Qt.WindowMinimizeButtonHint | Qt.WindowStaysOnTopHint
 
     // Esc 关闭
     Shortcut { sequence: "Esc"; onActivated: chatPanel.close() }
@@ -34,6 +34,71 @@ Window {
         anchors.fill: parent
         anchors.margins: 12
         spacing: 8
+
+        // ---- 工具栏（T-214：清空对话 / 最小化 / 关闭）----
+        // 用户要求"窗口至少需要一个清空列表、最小化、关闭"：
+        // 系统标题栏只有关闭按钮（且随 Windows 主题变化），这里给出三个常驻、明确的按钮。
+        //
+        // 布局坑（已踩）：Button 有默认 implicitWidth，若不显式限宽，三个按钮会同 RowLayout
+        // 抢空间，把左边的标题挤成"和…"。必须给标题 Layout.fillWidth + 按钮固定宽度。
+        RowLayout {
+            objectName: "chatToolbar"
+            Layout.fillWidth: true
+            spacing: 6
+
+            Text {
+                objectName: "chatTitleText"
+                Layout.fillWidth: true
+                Layout.minimumWidth: 80
+                text: "和灵宠聊聊"
+                color: theme.textPrimary
+                font.pixelSize: theme.fontBody
+                font.bold: true
+                elide: Text.ElideRight
+            }
+            Button {
+                objectName: "chatClear"
+                // 两段式确认：首次点击变成"确认清空"，4 秒内再点才真清空，避免误点清掉历史
+                property bool armed: false
+                text: armed ? "确认清空" : "清空"
+                Layout.preferredWidth: armed ? 76 : 52
+                flat: true
+                padding: 6
+                font.pixelSize: theme.fontCaption
+                onClicked: {
+                    if (armed) {
+                        if (conversation)
+                            conversation.clearHistory()
+                        armed = false
+                        chatClearArmTimer.stop()
+                    } else {
+                        armed = true
+                        chatClearArmTimer.restart()
+                    }
+                }
+                Timer {
+                    id: chatClearArmTimer
+                    interval: 4000
+                    onTriggered: chatClear.armed = false
+                }
+            }
+            Button {
+                objectName: "chatMinimize"
+                text: "—"
+                Layout.preferredWidth: 32
+                flat: true
+                padding: 6
+                onClicked: chatPanel.showMinimized()
+            }
+            Button {
+                objectName: "chatClose"
+                text: "✕"
+                Layout.preferredWidth: 32
+                flat: true
+                padding: 6
+                onClicked: chatPanel.close()
+            }
+        }
 
         // ---- 消息区 ----
         Item {

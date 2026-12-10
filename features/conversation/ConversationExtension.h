@@ -45,13 +45,23 @@ class ConversationExtension : public QObject, public IFeature
     Q_PROPERTY(QString fallbackBaseUrl READ fallbackBaseUrl NOTIFY configChanged)
     Q_PROPERTY(bool usingDefault READ usingDefault NOTIFY configChanged)   // 当前是否走内置默认（免费）通道
     Q_PROPERTY(QString defaultModel READ defaultModel CONSTANT)            // 内置默认通道的模型名（设置页展示用）
+    Q_PROPERTY(bool customEnabled READ customEnabled NOTIFY configChanged)  // 用户是否已在设置里开启自定义接口
+    Q_PROPERTY(bool customReady READ customReady NOTIFY configChanged)     // 自定义配置是否完整（地址+模型+密钥）
+    Q_PROPERTY(QString importError READ importError NOTIFY importResult)   // 最近一次导入失败的中文原因（成功时为空）
+    Q_PROPERTY(bool customDirty READ customDirty NOTIFY configChanged)     // 导入后尚未写入的配置（"保存"按钮据此显示）
+    Q_PROPERTY(bool fallbackEnabled READ fallbackEnabled NOTIFY configChanged)  // 备用通道开关（T-212，默认关闭）
+    Q_PROPERTY(bool fallbackReady READ fallbackReady NOTIFY configChanged)      // 备用配置是否完整（地址+模型+密钥）
 
 public:
     // 内置默认通道（T-209）：免密钥的公共 AI 服务，开箱即用。
-    // 用户未配置自己的接口时自动启用；一旦在设置里填写了接口，即完全覆盖默认通道。
+    // 默认始终走它；只有用户在设置里主动打开"使用自定义接口"开关、且自定义配置完整时才改用自定义接口。
     // 注意：公共端点无服务保障、对话内容会发往第三方——设置页必须如实告知，由用户决定是否改用自己的接口。
     static QString defaultBaseUrl() { return QStringLiteral("https://text.pollinations.ai/openai"); }
     static QString defaultModel() { return QStringLiteral("openai"); }
+    // 自定义接口开关的持久化键（存放在对话扩展私有状态文件里）
+    static QString customEnabledKey() { return QStringLiteral("customEnabled"); }
+    // 备用通道开关的持久化键（T-212）
+    static QString fallbackEnabledKey() { return QStringLiteral("fallbackEnabled"); }
     // 情绪触发回调（组合根用 PetEngine::simulateClickInteraction / triggerConfused 等填充）
     using MoodTrigger = std::function<void(const QString &mood)>;
 
@@ -76,8 +86,21 @@ public:
 
     // 配置保存（设置面板调用）：apiKey 非空时才写入凭据管理器（空 = 保持原值）
     Q_INVOKABLE void saveApiConfig(const QString &baseUrl, const QString &model, const QString &apiKey);
+    // 自定义接口开关（T-210）：默认关闭 = 始终走内置免费通道；打开后若自定义配置完整则改走自定义接口
+    Q_INVOKABLE void setCustomEnabled(bool enabled);
+    // 从配置文件导入自定义接口（T-211）：文件格式 {"baseUrl":"...","model":"...","apiKey":"..."}。
+    // 只读取不启用——导入后仍需用户保存并打开开关才生效。返回 false = 文件读不了或内容不完整。
+    Q_INVOKABLE bool importCustomConfig(const QString &path);
     // 备用通道（主 key 额度用尽时自动切换；key 直接计费）：参数为空 = 保持原值
     Q_INVOKABLE void saveFallbackConfig(const QString &baseUrl, const QString &model, const QString &apiKey);
+    // 备用通道开关（T-212）：默认关闭 = 额度用尽时直接如实报错，不再自动切换；
+    // 打开且备用配置完整时才允许自动切换（避免在用户不知情时产生计费调用）
+    Q_INVOKABLE void setFallbackEnabled(bool enabled);
+    bool fallbackEnabled() const { return m_fallbackEnabled; }
+    bool fallbackReady() const;
+    // 是否允许使用备用通道 = 开关打开 && 配置完整。applyFallbackConfig() 的唯一准入条件，
+    // 也供断言直接验证真实判定路径（只读字段的断言抓不到"判断被删掉"的缺陷）。
+    bool canUseFallback() const;
     // 清除已保存的密钥
     Q_INVOKABLE void clearApiKey();
 
@@ -95,6 +118,10 @@ public:
     QString fallbackModel() const { return m_backupModelCache; }
     QString fallbackBaseUrl() const { return m_backupBaseUrlCache; }
     bool usingDefault() const { return m_usingDefault; }
+    bool customEnabled() const { return m_customEnabled; }
+    bool customReady() const { return !m_baseUrlCache.isEmpty() && !m_modelCache.isEmpty() && m_apiKeySet; }
+    QString importError() const { return m_importError; }
+    bool customDirty() const { return m_customDirty; }
 
     // 持久化文件路径（供 selftest 断言）
     static QString storagePath();
@@ -113,6 +140,7 @@ signals:
     void streamingChanged();
     void errorChanged();
     void configChanged();
+    void importResult();       // 导入自定义配置结束（成功或失败；失败原因见 importError）
     void messagesChanged();
     // 请求用户打开对话卡片（点击宠物时；由 main.cpp 创建/显示 ChatPanel 窗口）
     void panelRequested();
@@ -130,6 +158,8 @@ private:
     void load();
     void save();
     void applyConfigToClient();
+    void setCustomEnabledRaw(bool enabled);   // 只改状态并持久化，不触碰界面相关标志
+    void refreshApiKeyFlag();                 // 从凭据管理器刷新 m_apiKeySet
     bool applyFallbackConfig();          // 切到备用通道；返回 false = 无可用备用配置
     void appendMessage(const QString &role, const QString &content);
     QString detectMood(const QString &reply) const;
@@ -155,6 +185,11 @@ private:
     bool m_fallbackActive = false;   // 当前请求是否走备用通道
     bool m_fallbackTried = false;    // 本轮对话是否已尝试过 fallback（避免循环重试）
     bool m_usingDefault = false;     // 当前是否走内置默认（免费）通道
+    bool m_customEnabled = false;    // 用户是否主动开启了自定义接口（默认 false = 走免费通道）
+    bool m_customDirty = false;      // 导入了配置但还没点"保存"
+    bool m_fallbackEnabled = false;  // 备用通道开关（T-212，默认 false = 额度用尽只报错不切换）
+    QString m_importError;           // 最近一次导入失败的原因（中文，直接显示给用户）
+    QString m_pendingApiKey;         // 导入所得、尚未保存的密钥（只在内存里，点"保存"才进凭据管理器）
     QList<ChatMessage> m_lastContext;   // 最近一次发送的上下文（fallback 重发用）
 
     static constexpr int kMaxMessages = 50;

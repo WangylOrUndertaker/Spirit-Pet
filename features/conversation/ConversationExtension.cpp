@@ -45,15 +45,12 @@ void ConversationExtension::initialize()
         return;
     m_initialized = true;
     load();
+    refreshApiKeyFlag();
     applyConfigToClient();
     if (m_llm) {
         connect(m_llm, &ILlmClient::deltaReceived, this, &ConversationExtension::onDelta);
         connect(m_llm, &ILlmClient::finished, this, &ConversationExtension::onFinished);
         connect(m_llm, &ILlmClient::failed, this, &ConversationExtension::onFailed);
-    }
-    if (m_creds) {
-        const auto key = m_creds->get(apiKeyCredKey());
-        m_apiKeySet = key.has_value() && !key->isEmpty();
     }
 }
 
@@ -80,21 +77,30 @@ void ConversationExtension::setMoodTrigger(MoodTrigger trigger)
 
 // ---- 配置 ----
 
+void ConversationExtension::refreshApiKeyFlag()
+{
+    m_apiKeySet = false;
+    if (!m_creds)
+        return;
+    const auto key = m_creds->get(apiKeyCredKey());
+    m_apiKeySet = key.has_value() && !key->isEmpty();
+}
+
 void ConversationExtension::applyConfigToClient()
 {
     if (!m_llm || !m_creds)
         return;
-    const auto key = m_creds->get(apiKeyCredKey());
-    m_apiKeySet = key.has_value() && !key->isEmpty();
+    refreshApiKeyFlag();   // 每次都从凭据管理器重读，避免内存标志与实际不一致
 
-    // 内置默认通道（T-209）：用户没有自己的可用配置时，自动落到免密钥的默认通道，
-    // 保证"装好就能聊"；用户一旦配置了自己的接口，以下分支不会命中，完全按用户的配置走。
-    const bool userConfigComplete = !m_baseUrlCache.isEmpty() && !m_modelCache.isEmpty() && m_apiKeySet;
+    // 通道选择（T-209 / T-210）：默认始终走内置免费通道；只有用户在设置里主动打开
+    // "使用自定义接口"开关、并且自定义配置完整（地址 + 模型 + 密钥）时，才改走自定义接口。
+    // 开关关闭时即使本地存有自定义配置也不会使用——"是否使用"只由开关决定。
     LlmConfig cfg;
-    if (userConfigComplete) {
+    const bool useCustom = m_customEnabled && customReady();
+    if (useCustom) {
         cfg.baseUrl = m_baseUrlCache;
         cfg.model = m_modelCache;
-        cfg.apiKey = *key;
+        cfg.apiKey = *m_creds->get(apiKeyCredKey());
         m_usingDefault = false;
     } else {
         cfg.baseUrl = defaultBaseUrl();
@@ -106,16 +112,80 @@ void ConversationExtension::applyConfigToClient()
     emit configChanged();
 }
 
+void ConversationExtension::setCustomEnabledRaw(bool enabled)
+{
+    if (m_customEnabled == enabled)
+        return;
+    m_customEnabled = enabled;
+    save();
+}
+
+void ConversationExtension::setCustomEnabled(bool enabled)
+{
+    setCustomEnabledRaw(enabled);
+    applyConfigToClient();
+}
+
+// 从文件导入自定义接口配置。只读取、不启用：导入后配置停在"待保存"状态，
+// 用户点"保存"才写入，再打开开关才会真正使用。
+bool ConversationExtension::importCustomConfig(const QString &path)
+{
+    m_importError.clear();
+    const QString trimmed = path.trimmed();
+    if (trimmed.isEmpty()) {
+        m_importError = QStringLiteral("没有选择文件");
+        emit importResult();
+        return false;
+    }
+    QFile f(trimmed);
+    if (!f.open(QIODevice::ReadOnly)) {
+        m_importError = QStringLiteral("文件打不开，请确认它还存在、并且没有被其他程序占用");
+        emit importResult();
+        return false;
+    }
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        m_importError = QStringLiteral("文件内容不是有效的配置（需要 JSON 格式）");
+        emit importResult();
+        return false;
+    }
+    const QJsonObject root = doc.object();
+    const QString baseUrl = root.value(QStringLiteral("baseUrl")).toString().trimmed();
+    const QString model = root.value(QStringLiteral("model")).toString().trimmed();
+    const QString apiKey = root.value(QStringLiteral("apiKey")).toString().trimmed();
+    if (baseUrl.isEmpty() || model.isEmpty() || apiKey.isEmpty()) {
+        m_importError = QStringLiteral("配置不完整：接口地址、模型名称、API Key 三项都必须有");
+        emit importResult();
+        return false;
+    }
+    m_baseUrlCache = baseUrl;
+    m_modelCache = model;
+    m_apiKeySet = true;
+    m_customDirty = true;
+    m_pendingApiKey = apiKey;
+    emit configChanged();
+    emit importResult();
+    return true;
+}
+
 void ConversationExtension::saveApiConfig(const QString &baseUrl, const QString &model, const QString &apiKey)
 {
-    if (m_creds && !apiKey.isEmpty())
-        m_creds->set(apiKeyCredKey(), apiKey.trimmed());
+    // 密钥来源优先级：本次传入的 > 导入所得尚未保存的 > 保持凭据管理器里的原值。
+    // 导入流程不经过输入框，如果这里直接清掉待保存的密钥，"导入后点保存"就会丢掉密钥。
+    QString keyToStore = apiKey.trimmed();
+    if (keyToStore.isEmpty() && m_customDirty)
+        keyToStore = m_pendingApiKey;
+    if (m_creds && !keyToStore.isEmpty())
+        m_creds->set(apiKeyCredKey(), keyToStore);
     // baseUrl / model 存在扩展自己的设置节点里（不侵入 SettingsStore 的接口面；
     // 它们随对话历史一起持久化，语义上属于本扩展的私有状态）
     // 必须同时更新内存缓存：只写文件不更新缓存，会导致"文件是对的、运行时却读到旧值/空值"
     // （曾出现设置页保存后 baseUrl/model 在内存中变空、界面显示走默认通道的回归）。
     m_baseUrlCache = baseUrl.trimmed();
     m_modelCache = model.trimmed();
+    m_customDirty = false;
+    m_pendingApiKey.clear();
     save();
     applyConfigToClient();
 }
@@ -128,6 +198,29 @@ void ConversationExtension::clearApiKey()
 }
 
 // ---- 备用通道 ----
+
+// 备用通道配置是否完整（T-212）：地址 + 模型 + 密钥三者齐全才算"可开启"。
+// 密钥每次从凭据管理器重读，不信任内存标志。
+bool ConversationExtension::fallbackReady() const
+{
+    if (m_backupModelCache.isEmpty())
+        return false;
+    if (m_backupBaseUrlCache.isEmpty())
+        return false;
+    if (!m_creds)
+        return false;
+    const auto key = m_creds->get(backupKeyCredKey());
+    return key.has_value() && !key->isEmpty();
+}
+
+void ConversationExtension::setFallbackEnabled(bool enabled)
+{
+    if (m_fallbackEnabled == enabled)
+        return;
+    m_fallbackEnabled = enabled;
+    save();
+    emit configChanged();
+}
 
 void ConversationExtension::saveFallbackConfig(const QString &baseUrl, const QString &model, const QString &apiKey)
 {
@@ -149,11 +242,23 @@ bool ConversationExtension::isQuotaError(const QString &msg) const
         || msg.contains(QLatin1String("429"), Qt::CaseInsensitive);
 }
 
+// 是否允许使用备用通道（T-212）：开关必须打开 + 备用配置必须完整。
+// 单独抽出来是为了让断言能直接验证"真实判定路径"——如果断言只读 m_fallbackEnabled 字段，
+// 那么把 applyFallbackConfig() 里的开关判断删掉也测不出来（负向验证会通过 = 断言无效）。
+bool ConversationExtension::canUseFallback() const
+{
+    return m_fallbackEnabled && fallbackReady();
+}
+
 // 切换到备用 key + 备用模型，重发最近一次请求的上下文。
-// 返回 false 表示没有可用的备用配置（未设置备用 key 或模型）。
+// 返回 false 表示没有可用的备用配置（未开启备用通道、未设置备用 key 或模型）。
 bool ConversationExtension::applyFallbackConfig()
 {
     if (!m_llm || !m_creds)
+        return false;
+    // T-212：备用通道默认关闭。未开启时绝不自动切换——备用通道是计费接口，
+    // 在用户不知情的情况下切过去会产生扣费，必须先由用户在设置里主动打开开关。
+    if (!canUseFallback())
         return false;
     const auto backupKey = m_creds->get(backupKeyCredKey());
     const bool keyOk = backupKey.has_value() && !backupKey->isEmpty();
@@ -193,6 +298,9 @@ void ConversationExtension::load()
     m_baseUrlCache.clear();
     m_modelCache.clear();
     m_backupModelCache.clear();
+    m_backupBaseUrlCache.clear();
+    m_customEnabled = false;
+    m_fallbackEnabled = false;
 
     QFile f(storagePath());
     if (!f.open(QIODevice::ReadOnly))
@@ -205,6 +313,8 @@ void ConversationExtension::load()
     m_modelCache = root.value(QStringLiteral("model")).toString();
     m_backupModelCache = root.value(QStringLiteral("backupModel")).toString();
     m_backupBaseUrlCache = root.value(QStringLiteral("backupBaseUrl")).toString();
+    m_customEnabled = root.value(customEnabledKey()).toBool(false);
+    m_fallbackEnabled = root.value(fallbackEnabledKey()).toBool(false);
     m_history = root.value(QStringLiteral("messages")).toArray();
 }
 
@@ -215,6 +325,8 @@ void ConversationExtension::save()
     root.insert(QStringLiteral("model"), m_modelCache);
     root.insert(QStringLiteral("backupModel"), m_backupModelCache);
     root.insert(QStringLiteral("backupBaseUrl"), m_backupBaseUrlCache);
+    root.insert(customEnabledKey(), m_customEnabled);
+    root.insert(fallbackEnabledKey(), m_fallbackEnabled);
     root.insert(QStringLiteral("messages"), m_history);
     QDir().mkpath(QFileInfo(storagePath()).absolutePath());
     QSaveFile out(storagePath());
@@ -383,9 +495,24 @@ void ConversationExtension::onFailed(int requestId, const QString &message)
         return;
     m_activeRequest = 0;
 
-    // 主通道额度用尽 → 自动切备用通道重发（仅一次，避免循环）
-    if (!m_fallbackTried && isQuotaError(message) && applyFallbackConfig())
+    // 主通道额度用尽 → 尝试切备用通道重发（仅一次，避免循环）。
+    // T-212：备用通道需用户手动开启；未开启时不做切换，改为给出明确的中文提示，
+    // 告诉用户"额度用尽"以及"备用通道未开启"，而不是把上游的原始错误直接抛给用户。
+    if (!m_fallbackTried && isQuotaError(message)) {
+        if (applyFallbackConfig())
+            return;
+        m_streamingText.clear();
+        m_busy = false;
+        m_lastError = m_fallbackEnabled
+                ? QStringLiteral("当前接口额度已用尽，且备用通道配置不完整（地址/模型/密钥需齐全）")
+                : QStringLiteral("当前接口额度已用尽。可在设置里开启备用通道，额度用尽时自动切换");
+        emit busyChanged();
+        emit streamingChanged();
+        emit errorChanged();
+        if (m_moodTrigger)
+            m_moodTrigger(QStringLiteral("confused"));
         return;
+    }
 
     m_streamingText.clear();
     m_busy = false;
