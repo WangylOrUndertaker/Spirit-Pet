@@ -61,6 +61,7 @@
 | `docs/test/TESTING.md` | AI + 验证者 | 验证交付时 |
 | `docs/test/DELIVERY.md` | 用户 + AI | 查交付状态时 |
 | `docs/todo/待您处理.md` | **用户** | 收到交付汇报后，看有没有需要自己出面的事 |
+| `docs/handoff/` | **外部 AI / 外部团队** | 接手外发任务时（自包含，不需读本项目其他文档） |
 | `docs/DIRECTIVES.md` | AI | 理解"为什么是现在这样"时 |
 
 ---
