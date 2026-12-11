@@ -526,3 +526,39 @@
 | 关联 | `features/conversation/ConversationExtension.h/.cpp`、`ui/qml/SettingsPanel.qml`、`app/main.cpp`（E11/E16）、`core/PetApplication.cpp`（命令通道）、`~/.workbuddy/pet-conversation.json`（清理旧字段） |
 
 ---
+
+### D-35 验证必须驱动真实程序，且验证脚本自己也要被验证（2026-12-11）
+
+| 项 | 内容 |
+|----|------|
+| 背景 | 用户 D-33 第 2 点批评："你先做还是没有验证功能就直接提交了，这是大忌，如果你有不确定的可以问我，不要用不了"。本轮把"验证"这件事本身做成可执行的东西，而不是再写一遍"我验过了"。 |
+| 判据（可机械执行） | **自测通过 ≠ 真能用。** 自测证明内部逻辑对，不证明真实链路通。凡涉及外部服务 / 持久化 / 跨进程的功能，交付前必须有一步是"启动真实程序 → 走真实链路 → 看真实返回"，失败要能看到失败在哪一环。 |
+| 落地①：持久化真验 | `tools/test/verify_persist.py`：保存配置 → 杀进程 → 重启 → 读回。实测地址/模型/密钥三项全部原样回来，脚本结束写回用户原值。**光看代码里有 `save()` 不算验证**——本项目真实发生过"文件对、内存缓存旧"的回归。 |
+| 落地②：飞书链路真验 | `tools/test/verify_feishu_chain.py`：13 项逐环断言（凭证写入 / 授权链接的 `client_id` + 固定端口 + state 随机 / 伪造 state 被拒 / 假 code 的错误文案可操作 / 未授权查询被拒且引导指向设置页而非命令行），全 PASS。 |
+| 落地③：验证中发现的产品缺口 | 写脚本清理假凭证时才暴露：**原先只能覆盖不能清空 App 凭证**。用户换飞书应用时旧 App ID 永远留在凭据管理器里，设置页一直显示"已配置"。补 `feishu-clear-app` + `FeishuOAuthBackend::clearAppCredentials()`（先 signOut 再删凭证，避免"token 在、App 没了"的半截状态）。 |
+| 落地④：验证脚本自身的两个错误（同样要记） | ① 断言把飞书参数名写成 `app_id`，实际是 `client_id` → 误报"缺 App ID"，而 URL 一直是对的。**教训：断言前先看真实返回，别照记忆写参数名。** ② 脚本文档写"结束会清除假凭证"，代码根本没实现 → 假 App ID 真的留在了用户机器上。**教训：脚本声称的清理动作必须真写代码，否则那句注释就是在骗自己。** |
+| 落地⑤：检查脚本误诊的修法 | 门禁 `check-selftest-restore.py` 报 FAIL「用户设置未被测试改动」，单跑 2 秒就 PASS。真因：前面单实例检查留下的实例占着单实例管道 → `--selftest` 新进程启动即退 → 自测根本没跑。修法：前置 `taskkill` 清残留，并在"设置没变"时补**进程存活证据**（已退=环境问题 / 活着但没改=覆盖问题），不再把环境问题伪装成产品缺陷。 |
+| 验证 | E1~E20 全 PASS；`verify_persist.py` PASS；`verify_feishu_chain.py` 13/13 PASS 且假凭证已清除（`appCredentialsReady=False`）；`check-doc-facts` 抓到我漏改的任务数 64→65 并已订正 |
+| 关联 | `tools/test/verify_persist.py`（新）、`tools/test/verify_feishu_chain.py`（新）、`tools/dev/check-selftest-restore.py`、`integration/FeishuOAuthBackend.*`、`features/feishu/FeishuExtension.*`、`core/PetApplication.cpp` |
+
+---
+
+### D-36 六条收敛：砍功能、修边界、加图片、去冗余、校验前置（2026-12-11）
+
+| 项 | 内容 |
+|----|------|
+| 原始指令 | 用户六条，原文见下四行（第 1、2、3 条缩减与修复，第 4 条新增，第 5、6 条工程效率）：<br>①"设置页面大小切换这个功能砍掉，我们需要的尺寸就是最小的尺寸，再小一点"<br>②"拖入密钥这个功能砍掉，只需要手动输入就行"<br>③"这个宠物一定不能超过屏幕范围，现在我宠物又找不到了"<br>④"我们调用的模型如何支持图片，我需要再对话框支持图片。我发送的内容也需要支持图片"<br>⑤"目前任务执行的越来越慢了，是不是工作区有很多冗余的历史数据，你可以按需清理掉"<br>⑥"代码提交一版比较慢，所以再代码提交前需要保证任务准确了，不需要再代码提交过程中，再去校验问题" |
+| 分类 | ①② 需求缩减（**砍功能**）｜③ 缺陷（**用户第二次报同一问题**）｜④ 新功能｜⑤⑥ 工程效率 |
+| 落地①：尺寸固定 | 三档（small/medium/large）全部删掉，`Main.qml` 固定 `petSize = 110`（原 small 是 130，按"再小一点"再降 20）。`PetModel::setSize()` 改为**强制落回 small**（不是空实现——旧配置文件里存着 medium/large，空实现会让它继续生效）。E11 相应改写：不再"点按钮验证切换"，而是断言**控件不存在 + 值固定 + API 已移除**三重，防"以后悄悄加回来"。 |
+| 落地②：只留手动输入 | 删设置页整块拖入导入（`llmDropArea`/`llmImportButton`/`llmPathField`/`llmImportStatus` 及 `importCustomConfig`/`customDirty`/`m_pendingApiKey` 整套）。D-34 已把三个字段改成可编辑 + 自动落盘，拖入这条路径本来就成了第二套入口——**同一件事两个入口，必然有一个先坏**。 |
+| 落地③：宠物不能超屏 | **根因不是"边界算法写错了"，是同一件事有两份实现**：`PetEngine::clampToScreen`（`kMinVisiblePx=80`）与 `WindowDragHelper::clampToScreen`（`kMinVisiblePx=60`），常量不一致，且两份都只保证"左上角附近留一点可见"。用户 `pet3d-state.json` 存的 `x=1828`，屏宽 1920、窗宽 260 → 右边界超出 168px，只留下左上角 80px 落在屏内，宠物图形本身完全在屏外。<br>修法：① 删掉 `PetEngine` 那份，**只留 `WindowDragHelper` 一份**，`PetEngine` 委托过去；② 语义从"部分可见"改为**整窗完整落在可用区内**（左/上不越左上角，右/下不越右下角）；③ 补 `resetPositionToCenter()` 自救入口——窗口真跑到屏外时用户连右键菜单都点不到，没有这个就只能去改配置文件，等于没有自救手段。<br>更关键的是 **E10 断言当时把缺陷当成了正确行为**：原断言 `x <= avail.right() - kMinVisiblePx + 1`，正是这条断言让"超屏"一路绿灯。已改为断言"整窗在屏内"，并**加了负向用例**：强行把窗口摆到屏外再走一次 clamp，必须被拉回。 |
+| 落地④：对话支持图片 | 三层都改：`ChatMessage` 加 `imagePaths`；`OpenAiLlmClient` 构造多模态 content 数组（`{"type":"text"}` + `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`）；QML 加待发缩略图预览、移除按钮、气泡缩略图。<br>**图片走 base64 内联，不走图床**——用户发的图不该被上传到第三方。体积代价 ×1.37，单图上限 10MB。<br>**"先拦"而不是"假装支持"**：实测免费通道 `text.pollinations.ai` 对图片返回 `{"error":{"message":"This model does not support image input"}}`，所以 `sendMessageWithImages` 在免费通道下直接拒绝并说明"要发图请换成支持图片的接口"，选图按钮也按 `supportsImages()` 置灰 + ToolTip 说明原因。**不让人点了才被拒。** |
+| 落地④-1：选图对话框的三条路（**我在这里犯过一次错**） | ① `Qt.labs.platform`：需 windeployqt 部署，开发目录没有 → 运行时 `module "Qt.labs.platform" is not installed`，**整个 ChatPanel 加载失败、对话面板打不开**（E14 `bubbles=0`、E18 `chat=0` 真 FAIL，自测抓到）。② `QtQuick.Dialogs`：14MB。③ C++ `QFileDialog`：只多 `Qt5Widgets.dll` 5.5MB。最终用④**纯 Win32 `GetOpenFileNameW`：0 新增体积**。 |
+| 落地④-2：**代价判断的归属必须写清** | 我曾在 `REQ-210` 风险表、`DIRECTIVES.md` D-210、两份交接书里写过"避免引入 Widgets 让安装包翻倍"。用户质问 **"这个是谁定的，我没定啊"**。查实：这四处全是我自己在"风险/评估"栏写的**评估**，用户从未表态；且我把 `QtQuick.Dialogs` 的 14MB **错误套用**到 C++ 方案的 5.5MB 上（安装包实数 14.4MB，加 5.5MB 是约 20MB，不是翻倍）。已在代码注释与 `CMakeLists.txt` 明确标注"这是 AI 自己的评估，不是用户决定，不要当产品约束引用"。**教训：把自己的评估写成"项目既有约束"，再用它去否决方案，等于自己给自己造了一道假的墙。** |
+| 落地⑤：体检与清理 | 183M → 85M（-54%）。**156M 是构建产物**（`build-debug`/`installer-staging`/`CMakeFiles`，可再生），已清；`bin/SpiritPet.exe` 按用户选择保留。<br>**但真正让"任务变慢"的不是仓库体积，是本会话历史 18MB**——每轮请求都全量带上。按用户要求"教我怎么做，我自己决定"，只给方法，**不擅自删个人会话数据**。 |
+| 落地⑥：校验前置 | 实测三项慢检查合计 46s（`check-selftest-restore` 33.9s + `check-no-console` 6.3s + `check-single-instance` 5.6s），而这三项**在 `selftest.ps1` 完整模式里已经跑过**，门禁再跑一遍是纯重复。改为：自测通过时写 `build-ninja/.selftest-passed` 标记（含时间戳 + HEAD + 三项结论），门禁读标记 + 校验时效（`tools/dev/stamp-age.py`）。**门禁 52s → 6.6s（-87%）**，且"标记过期/HEAD 不匹配"会强制重跑，不会放过脏状态。 |
+| 落地⑦：本轮自查出的自身缺陷 | ① QML `conversation.fallbackUsed` 引用了 D-34 已删属性 → `Unable to assign [undefined]`，"思考中"文案永远走不到备用分支（E16 只数通道数量，抓不到渲染文案）。② `Flow { objectName: "chatPendingImages" }` **只写了 objectName、没写 id**，而全文件 8 处按 id 引用 → `ReferenceError`，选图/发送/移除三个动作全部静默失效。③ 同类问题在 `Repeater.model` 上又出一次（隐式作用域查找时好时坏）→ 统一改成显式 `id.property` 路径。④ 历史消息里图片文件已不在时，气泡留一块空白 + 一直刷 `QML Image: Cannot open` 警告 → 改为显示"图片已不在本地"占位。 |
+| 验证 | E1~E20 全 PASS（含改写后的 E10 越界恢复负向用例、E11 尺寸固定三重断言）；`verify_images.py` 4 项 PASS；`verify_persist.py` PASS；`verify_feishu_chain.py` 13/13 PASS；`check-deps` 通过；门禁耗时 6.6s |
+| 关联 | `platform/WindowDragHelper.*`、`core/PetEngine.*`、`features/pet/PetModel.cpp`、`features/conversation/ConversationExtension.*`、`integration/ILlmClient.h`、`integration/OpenAiLlmClient.cpp`、`ui/qml/{Main,PetView,SettingsPanel,ChatPanel}.qml`、`app/main.cpp`（E10/E11/E17）、`tools/dev/hooks/pre-commit`、`tools/dev/selftest.ps1`、`tools/dev/stamp-age.py`（新）、`tools/dev/build.ps1`、`tools/dev/check-selftest-restore.py`、`tools/test/verify_images.py`（新）、`CMakeLists.txt` |
+
+---
